@@ -101,6 +101,7 @@ enum gk_metal_kernel {
     GK_METAL_K_MUL_MAT,
     GK_METAL_K_MUL_MAT_TILED,
     GK_METAL_K_MUL_MAT_ID,
+    GK_METAL_K_CONV_3D,
     GK_METAL_K_COUNT,
 };
 
@@ -128,6 +129,7 @@ static const char * g_metal_kernel_names[GK_METAL_K_COUNT] = {
     "gk_mtl_mul_mat",
     "gk_mtl_mul_mat_tiled",
     "gk_mtl_mul_mat_id",
+    "gk_mtl_conv_3d",
 };
 
 // --------------------------------------------------------------------------
@@ -637,6 +639,11 @@ static bool gk_metal_supports_op(const struct gk_tensor * op) {
             return (op->type == GK_TYPE_F32 || op->type == GK_TYPE_F16) &&
                    op->src[1]->type == GK_TYPE_F32;
 
+        case GK_OP_CONV_3D:
+            // mirrors gk_compute_conv_3d: f32 input and f32 result
+            return op->type == GK_TYPE_F32 && op->src[1]->type == GK_TYPE_F32 &&
+                   gk_metal_readable(op->src[0]) && gk_metal_readable(op->src[1]);
+
         default:
             return false;
     }
@@ -776,6 +783,13 @@ static bool gk_metal_encode(struct gk_metal_backend_ctx * ctx,
         case GK_OP_IM2COL:
             which = GK_METAL_K_IM2COL;
             for (int i = 0; i < 7; ++i) { // s0, s1, p0, p1, d0, d1, is_2D
+                p.i[i] = gk_get_op_params_i32(node, i);
+            }
+            break;
+
+        case GK_OP_CONV_3D:
+            which = GK_METAL_K_CONV_3D;
+            for (int i = 0; i < 12; ++i) { // s, p, d, C, N, OC
                 p.i[i] = gk_get_op_params_i32(node, i);
             }
             break;
