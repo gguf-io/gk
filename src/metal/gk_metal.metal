@@ -889,6 +889,71 @@ kernel void gk_mtl_im2col(device const uchar * a [[buffer(0)]],
 }
 
 // --------------------------------------------------------------------------
+// conv_3d
+//
+// One thread per output element, mirroring gk_compute_conv_3d. src0 is the
+// kernel [KW, KH, KD, IC*OC], src1 the input [IW, IH, ID, C*N], dst
+// [OW, OH, OD, OC*N]. i[0..8] = s0,s1,s2,p0,p1,p2,d0,d1,d2; i[9] = C,
+// i[10] = N, i[11] = OC. A tap outside the padded input contributes zero.
+// --------------------------------------------------------------------------
+kernel void gk_mtl_conv_3d(device const uchar * a [[buffer(0)]],
+                           device const uchar * b [[buffer(1)]],
+                           device uchar *       d [[buffer(2)]],
+                           constant gk_mtl_params & p [[buffer(3)]],
+                           uint tid [[thread_position_in_grid]]) {
+    const int s0 = p.i[0], s1 = p.i[1], s2 = p.i[2];
+    const int p0 = p.i[3], p1 = p.i[4], p2 = p.i[5];
+    const int d0 = p.i[6], d1 = p.i[7], d2 = p.i[8];
+    const int C  = p.i[9], N = p.i[10], OC = p.i[11];
+
+    const long OW = p.dst.ne[0], OH = p.dst.ne[1], OD = p.dst.ne[2];
+    const long plane = OW * OH;
+    const long total = plane * OD * (long) OC * N;
+    if ((long) tid >= total) {
+        return;
+    }
+
+    const long ocn = tid / (plane * OD);
+    const long rem = tid % (plane * OD);
+    const long oz  = rem / plane;
+    const long rem2 = rem % plane;
+    const long oy  = rem2 / OW;
+    const long ox  = rem2 % OW;
+
+    const long ioc = ocn % OC;
+    const long in  = ocn / OC;
+
+    const long KW = p.src0.ne[0], KH = p.src0.ne[1], KD = p.src0.ne[2];
+    const long IW = p.src1.ne[0], IH = p.src1.ne[1], ID = p.src1.ne[2];
+
+    float acc = 0.0f;
+    for (long ic = 0; ic < C; ++ic) {
+        for (long kz = 0; kz < KD; ++kz) {
+            const long sz = oz * s2 + kz * d2 - p2;
+            if (sz < 0 || sz >= ID) {
+                continue;
+            }
+            for (long ky = 0; ky < KH; ++ky) {
+                const long sy = oy * s1 + ky * d1 - p1;
+                if (sy < 0 || sy >= IH) {
+                    continue;
+                }
+                for (long kx = 0; kx < KW; ++kx) {
+                    const long sx = ox * s0 + kx * d0 - p0;
+                    if (sx < 0 || sx >= IW) {
+                        continue;
+                    }
+                    acc += gk_mtl_get(a, p.src0, kx, ky, kz, ioc * C + ic) *
+                           gk_mtl_get(b, p.src1, sx, sy, sz, in * C + ic);
+                }
+            }
+        }
+    }
+
+    gk_mtl_set(d, p.dst, ox, oy, oz, ocn, acc);
+}
+
+// --------------------------------------------------------------------------
 // row-wise kernels
 //
 // One threadgroup per destination row. The reduction is the usual two stages:
