@@ -7730,10 +7730,14 @@ static __global__ void gk_cu_k_mul_mat_id(gk_tview as, gk_tview b, gk_tview ids,
 
     const int32_t expert = *(const int32_t *) (ids.data + it * ids.nb[1] + is * ids.nb[0]);
 
+    // [k, 1, n_tok]: one activation row for all of a token's slots;
+    // [k, n_slots, n_tok]: a row per slot
+    const int64_t ib = is % b.ne[1];
+
     float acc[1] = { 0.0f };
 
     for (int64_t kk = threadIdx.x; kk < k_len; kk += blockDim.x) {
-        acc[0] += gk_cu_get_t<ATYPE>(as, kk, i0, expert, 0) * gk_cu_get(b, kk, 0, it, 0);
+        acc[0] += gk_cu_get_t<ATYPE>(as, kk, i0, expert, 0) * gk_cu_get(b, kk, ib, it, 0);
     }
 
     gk_cu_reduce_n<1>(acc, shared);

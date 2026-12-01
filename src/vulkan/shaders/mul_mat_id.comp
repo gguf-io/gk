@@ -28,9 +28,12 @@ void main() {
     const uint off = P.src2.base + it * P.src2.nb.y + is * P.src2.nb.x;
     const uint expert = uint(int(s2[off >> 2]));
 
+    // one activation row for all of a token's slots ([k, 1, n_tok]) or a row per slot
+    const uint ib = is % P.src1.ne.y;
+
     float acc = 0.0;
     for (uint kk = tid; kk < P.src0.ne.x; kk += 256u) {
-        acc += a_getq(P.src0, kk, i0, expert, 0u) * b_get(P.src1, kk, 0u, it, 0u);
+        acc += a_getq(P.src0, kk, i0, expert, 0u) * b_get(P.src1, kk, ib, it, 0u);
     }
 
     const float total = gk_block_sum(acc, tid);

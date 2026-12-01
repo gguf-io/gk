@@ -1533,7 +1533,8 @@ kernel void gk_mtl_mul_mat_id(device const uchar * as  [[buffer(0)]],
     const int expert = *(device const int *) (ids + it * p.src2.nb[1] + is * p.src2.nb[0]);
 
     const gk_mtl_row_view arow = gk_mtl_row_view_make(as, p.src0, i0, (long) expert, 0);
-    const gk_mtl_row_view brow = gk_mtl_row_view_make(b,  p.src1, 0, it, 0);
+    // one activation row for all of a token's slots ([k, 1, n_tok]) or a row per slot
+    const gk_mtl_row_view brow = gk_mtl_row_view_make(b,  p.src1, is % (long) p.src1.ne[1], it, 0);
 
     const int k_len = (int) p.src0.ne[0];
 

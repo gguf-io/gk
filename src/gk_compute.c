@@ -909,18 +909,26 @@ static void gk_compute_mul_mat_id(struct gk_compute_state * st, struct gk_tensor
     const int64_t it0 = GK_MIN(per_tok * st->ith, n_tok);
     const int64_t it1 = GK_MIN(it0 + per_tok, n_tok);
 
-    for (int64_t it = it0; it < it1; ++it) {
-        // one activation row per token, shared across that token's slots
-        const float * pb = gk_row_read(src1, 0, it, 0, b);
+    // The activations are [k, 1, n_tok] when every slot of a token reads the
+    // same row (the experts' first layer) and [k, n_slots, n_tok] when each
+    // slot has its own (the layer after it, fed by the first one's output).
+    const int64_t n_b = src1->ne[1];
 
-        const void * pdot = pb;
-        if (vdt != GK_TYPE_F32) {
-            void * q = gk_scratch_bytes(st, 2, gk_row_size(vdt, k));
-            vtr->from_float(pb, q, k);
-            pdot = q;
-        }
+    for (int64_t it = it0; it < it1; ++it) {
+        const void * pdot = NULL;
 
         for (int64_t is = 0; is < n_slots; ++is) {
+            if (is == 0 || n_b > 1) {
+                const float * pb = gk_row_read(src1, is % n_b, it, 0, b);
+
+                pdot = pb;
+                if (vdt != GK_TYPE_F32) {
+                    void * q = gk_scratch_bytes(st, 2, gk_row_size(vdt, k));
+                    vtr->from_float(pb, q, k);
+                    pdot = q;
+                }
+            }
+
             const int32_t * id_row =
                 (const int32_t *) gk_row_ptr(ids, it, 0, 0);
             const int32_t expert = id_row[is];
