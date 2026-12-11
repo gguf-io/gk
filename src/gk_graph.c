@@ -328,6 +328,14 @@ void gk_build_forward_expand(struct gk_cgraph * cgraph, struct gk_tensor * tenso
     }
 }
 
+// The visit without the marking: the tensor takes its place in the order and
+// stays a placeholder until an expand of something that reads it flags it.
+void gk_build_forward_order(struct gk_cgraph * cgraph, struct gk_tensor * tensor) {
+    GK_ASSERT(tensor != NULL);
+
+    gk_visit_parents(cgraph, tensor);
+}
+
 struct gk_tensor * gk_build_forward_select(struct gk_cgraph * cgraph,
                                            struct gk_tensor ** tensors,
                                            int n_tensors, int idx) {

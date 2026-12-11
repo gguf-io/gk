@@ -547,7 +547,7 @@ static enum gk_status gk_cpu_backend_compute(gk_backend_t backend, struct gk_cgr
 
 static bool gk_cpu_backend_supports_op(gk_backend_t backend, const struct gk_tensor * op) {
     GK_UNUSED(backend);
-    return gk_cpu_has_kernel(op->op);
+    return gk_cpu_supports_node(op);
 }
 
 // The CPU can compute out of any memory the host can address, which includes

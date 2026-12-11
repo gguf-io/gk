@@ -82,6 +82,34 @@ void ggml_compat_abort(const char * file, int line, const char * fmt, ...);
 enum ggml_status ggml_compat_status(enum gk_status st);
 
 // ---------------------------------------------------------------------------
+// scaled matmuls
+//
+// ggml_mul_mat_ext and ggml_mul_mat_id_ext with a weight scale are lowered to
+// the plain matmul followed by a multiply, so that the matmul - the part that
+// costs anything - stays exactly the node every backend already has a kernel
+// for. The caller is handed the multiply, since that is the value it asked
+// for, but it goes on to treat what it was handed as "the matmul": it sets a
+// precision on it, and it asks a device whether it supports it. The multiply
+// carries a mark so those calls can be pointed at the node they mean.
+//
+// The mark lives in the last op-param slot of the outer node, which neither
+// MUL nor MUL_ID uses for anything.
+// ---------------------------------------------------------------------------
+
+#define GGML_COMPAT_SCALED_SLOT  15
+#define GGML_COMPAT_SCALED_MAGIC 0x6b6d7873 // "sxmk"
+
+// the matmul behind a scaled-matmul result; any other tensor is returned as is
+static inline struct ggml_tensor * ggml_compat_matmul_of(const struct ggml_tensor * t) {
+    if (t != NULL && (t->op == GGML_OP_MUL || t->op == GGML_OP_MUL_ID) && t->src[0] != NULL &&
+        (t->src[0]->op == GGML_OP_MUL_MAT || t->src[0]->op == GGML_OP_MUL_MAT_ID) &&
+        gk_get_op_params_i32((const struct gk_tensor *) t, GGML_COMPAT_SCALED_SLOT) == GGML_COMPAT_SCALED_MAGIC) {
+        return t->src[0];
+    }
+    return (struct ggml_tensor *) t;
+}
+
+// ---------------------------------------------------------------------------
 // the layout contract, checked
 // ---------------------------------------------------------------------------
 
@@ -105,22 +133,34 @@ GGML_COMPAT_STATIC_ASSERT(GGML_MAX_DIMS == GK_MAX_DIMS && GGML_MAX_SRC == GK_MAX
 // the enums travel inside shared structs, so their values are the contract
 GGML_COMPAT_STATIC_ASSERT((int) GGML_TYPE_COUNT == (int) GK_TYPE_COUNT &&
                           (int) GGML_TYPE_Q4_K == (int) GK_TYPE_Q4_K &&
-                          (int) GGML_TYPE_NVFP4 == (int) GK_TYPE_NVFP4,
+                          (int) GGML_TYPE_NVFP4 == (int) GK_TYPE_NVFP4 &&
+                          (int) GGML_TYPE_F8_E4M3 == (int) GK_TYPE_F8_E4M3 &&
+                          (int) GGML_TYPE_F8_E4M3 == 43 && (int) GGML_TYPE_COUNT == 44,
                           "type enums must agree");
 GGML_COMPAT_STATIC_ASSERT((int) GGML_OP_COUNT == (int) GK_OP_COUNT &&
                           (int) GGML_OP_MUL_MAT == (int) GK_OP_MUL_MAT &&
                           (int) GGML_OP_FLASH_ATTN_EXT == (int) GK_OP_FLASH_ATTN_EXT &&
                           (int) GGML_OP_GLU == (int) GK_OP_GLU &&
                           (int) GGML_OP_ROPE_PE == (int) GK_OP_ROPE_PE &&
-                          (int) GGML_OP_DSV4_HC_POST == (int) GK_OP_DSV4_HC_POST,
+                          (int) GGML_OP_DSV4_HC_POST == (int) GK_OP_DSV4_HC_POST &&
+                          (int) GGML_OP_TOP_K_MASK == (int) GK_OP_TOP_K_MASK &&
+                          (int) GGML_OP_MUL_ID == (int) GK_OP_MUL_ID,
                           "op enums must agree");
 GGML_COMPAT_STATIC_ASSERT((int) GGML_UNARY_OP_COUNT == (int) GK_UNARY_OP_COUNT &&
                           (int) GGML_UNARY_OP_SILU == (int) GK_UNARY_OP_SILU &&
                           (int) GGML_UNARY_OP_XIELU == (int) GK_UNARY_OP_XIELU,
                           "unary enums must agree");
 GGML_COMPAT_STATIC_ASSERT((int) GGML_GLU_OP_COUNT == (int) GK_GLU_OP_COUNT &&
-                          (int) GGML_GLU_OP_SWIGLU_OAI == (int) GK_GLU_OP_SWIGLU_OAI,
+                          (int) GGML_GLU_OP_SWIGLU_OAI == (int) GK_GLU_OP_SWIGLU_OAI &&
+                          (int) GGML_GLU_OP_SITU == (int) GK_GLU_OP_SITU &&
+                          (int) GGML_GLU_OP_SWIGLU_CLAMP == (int) GK_GLU_OP_SWIGLU_CLAMP,
                           "glu enums must agree");
+GGML_COMPAT_STATIC_ASSERT((int) GGML_PREC_F32 == (int) GK_PREC_F32 &&
+                          (int) GGML_PREC_BF16 == (int) GK_PREC_BF16 &&
+                          (int) GGML_PREC_F16 == (int) GK_PREC_F16 &&
+                          (int) GGML_PREC_Q8 == (int) GK_PREC_Q8 &&
+                          (int) GGML_PREC_Q4 == (int) GK_PREC_Q4,
+                          "prec enums must agree");
 GGML_COMPAT_STATIC_ASSERT((int) GGML_STATUS_SUCCESS == (int) GK_STATUS_SUCCESS,
                           "status enums must agree");
 

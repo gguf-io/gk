@@ -666,6 +666,12 @@ static bool gk_vk_readable(const struct gk_tensor * t) {
 }
 
 static bool gk_vk_supports_op(const struct gk_tensor * op) {
+    // forms of the ops below that the kernels here do not look for - see the
+    // function; they run on the CPU
+    if (gk_op_is_cpu_only_variant(op)) {
+        return false;
+    }
+
     switch (op->op) {
         case GK_OP_NONE: case GK_OP_RESHAPE: case GK_OP_VIEW:
         case GK_OP_PERMUTE: case GK_OP_TRANSPOSE:

@@ -16,6 +16,10 @@ target_include_directories(test-foundation PRIVATE
 )
 add_test(NAME foundation COMMAND test-foundation)
 
+add_executable(test-select test_select.cpp)
+target_include_directories(test-select PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+add_test(NAME test-select COMMAND test-select)
+
 add_executable(test-threading test_threading.c)
 target_link_libraries(test-threading PRIVATE gk)
 target_include_directories(test-threading PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)

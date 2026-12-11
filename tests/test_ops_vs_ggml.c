@@ -448,9 +448,27 @@ static void test_attention(void) {
          gk_soft_max_ext(G, ga, gm, 0.125f, 8.0f),
          ggml_soft_max_ext(R, ra, rm, 0.125f, 8.0f), 1e-5);
 
-    TEST("diag_mask_inf",
-         gk_diag_mask_inf(G, ga, 0),
-         ggml_diag_mask_inf(R, ra, 0), 0.0);
+    // The reference no longer carries diag_mask_inf, so this one is checked
+    // against its definition: -inf strictly above the diagonal, the input
+    // everywhere else.
+    {
+        struct gk_tensor * go = gk_diag_mask_inf(G, ga, 0);
+        struct gk_cgraph * gg = gk_new_graph(G);
+        gk_build_forward_expand(gg, go);
+        gk_graph_compute(gg, g_threads);
+
+        g_checks++;
+        int64_t bad = 0;
+        const int64_t n0 = ga->ne[0], n1 = ga->ne[1];
+        for (int64_t i = 0; i < gk_nelements(ga); ++i) {
+            const int64_t c = i % n0, r = (i / n0) % n1;
+            const float want = c > r ? -INFINITY : ((const float *) ga->data)[i];
+            const float got  = ((const float *) go->data)[i];
+            bad += memcmp(&want, &got, sizeof(float)) != 0;
+        }
+        printf("  %-22s %s (%lld off)\n", "diag_mask_inf", bad ? "FAIL" : "ok  ", (long long) bad);
+        g_fails += bad ? 1 : 0;
+    }
 }
 
 static void test_rope(void) {
@@ -1101,14 +1119,14 @@ static void test_recurrent(void) {
         ((int32_t *) gids->data)[0] = 1; ((int32_t *) gids->data)[1] = 0;
         ((int32_t *) rids->data)[0] = 1; ((int32_t *) rids->data)[1] = 0;
 
-        TEST("ssm_scan mamba2", gk_ssm_scan(G, gs, gx, gdt, gA, gB, gC, gids),
-                                ggml_ssm_scan(R, rs, rx, rdt, rA, rB, rC, rids), 1e-4);
+        TEST("ssm_scan mamba2", gk_ssm_scan(G, gs, gx, gdt, gA, gB, gC, gids, 1),
+                                ggml_ssm_scan(R, rs, rx, rdt, rA, rB, rC, rids, 1), 1e-4);
 
         // Mamba-1 shape: A [d_state, n_head]
         struct gk_tensor * gA1; struct ggml_tensor * rA1;
         make_pair(d_state, n_head, 1, 1, 1.0f, &gA1, &rA1);
-        TEST("ssm_scan mamba1", gk_ssm_scan(G, gs, gx, gdt, gA1, gB, gC, gids),
-                                ggml_ssm_scan(R, rs, rx, rdt, rA1, rB, rC, rids), 1e-4);
+        TEST("ssm_scan mamba1", gk_ssm_scan(G, gs, gx, gdt, gA1, gB, gC, gids, 1),
+                                ggml_ssm_scan(R, rs, rx, rdt, rA1, rB, rC, rids, 1), 1e-4);
     }
 
     // The RWKV-shaped kernels: S 16, H 3, 6 tokens over 2 sequences. S stays
@@ -1296,6 +1314,767 @@ static void test_recurrent(void) {
     }
 }
 
+// --------------------------------------------------------------------------
+// The newer forms: ops and op variants that arrived after the first pass over
+// this file. Each is built through its own library's API on each side - the
+// two never share a node, an enum value or an op parameter - so what is
+// compared is what a caller of either would get.
+// --------------------------------------------------------------------------
+
+// For results that are data movement and nothing else: every byte the same.
+static void compare_exact(const char * name, const struct gk_tensor * a,
+                          const struct ggml_tensor * b) {
+    g_checks++;
+    printf("  %-22s ", name);
+
+    if (gk_nbytes(a) != ggml_nbytes(b)) {
+        printf("FAIL: %zu bytes vs %zu\n", gk_nbytes(a), ggml_nbytes(b));
+        g_fails++;
+        return;
+    }
+    if (memcmp(a->data, b->data, gk_nbytes(a)) != 0) {
+        size_t at = 0;
+        while (((const uint8_t *) a->data)[at] == ((const uint8_t *) b->data)[at]) {
+            at++;
+        }
+        printf("FAIL: first differing byte at %zu of %zu\n", at, gk_nbytes(a));
+        g_fails++;
+        return;
+    }
+    printf("ok   (%zu bytes, exact)\n", gk_nbytes(a));
+}
+
+// An i32 tensor of any rank, same contents on both sides, values in [lo, hi].
+static void make_pair_i32_4d(int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+                             int32_t lo, int32_t hi,
+                             struct gk_tensor ** ga, struct ggml_tensor ** ra) {
+    *ga = gk_new_tensor_4d(G, GK_TYPE_I32, ne0, ne1, ne2, ne3);
+    *ra = ggml_new_tensor_4d(R, GGML_TYPE_I32, ne0, ne1, ne2, ne3);
+
+    const int64_t n = ne0 * ne1 * ne2 * ne3;
+    for (int64_t i = 0; i < n; ++i) {
+        g_rng = g_rng * 6364136223846793005ull + 1442695040888963407ull;
+        const int32_t v = lo + (int32_t) ((g_rng >> 33) % (uint32_t) (hi - lo + 1));
+        ((int32_t *) (*ga)->data)[i] = v;
+        ((int32_t *) (*ra)->data)[i] = v;
+    }
+}
+
+// Both sides' values forced non-positive, for gates that have to decay.
+static void make_nonpositive(struct gk_tensor * g, struct ggml_tensor * r) {
+    for (int64_t i = 0; i < gk_nelements(g); ++i) {
+        const float v = -fabsf(((float *) g->data)[i]);
+        ((float *) g->data)[i] = v;
+        ((float *) r->data)[i] = v;
+    }
+}
+
+// An internal op - a custom node with no function, named by a string - with
+// the same integer parameters on each side.
+static struct gk_tensor * gk_internal(enum gk_type type, int64_t ne0, int64_t ne1, int64_t ne2,
+                                      int64_t ne3, struct gk_tensor ** args, int n_args,
+                                      const char * id) {
+    return gk_custom_4d(G, type, ne0, ne1, ne2, ne3, args, n_args, NULL,
+                        GK_N_TASKS_MAX, (void *) id);
+}
+
+static struct ggml_tensor * ref_internal(enum ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2,
+                                         int64_t ne3, struct ggml_tensor ** args, int n_args,
+                                         const char * id) {
+    return ggml_custom_4d(R, type, ne0, ne1, ne2, ne3, args, n_args, NULL,
+                          GGML_N_TASKS_MAX, (void *) id);
+}
+
+static void test_new_forms(void) {
+    printf("newer ops and op variants\n");
+
+    // ---- swiglu with both operands clamped ------------------------------
+    {
+        struct gk_tensor * ga, * gb; struct ggml_tensor * ra, * rb;
+        make_pair(64, 8, 2, 1, 6.0f, &ga, &ra); // well past the limit both ways
+        make_pair(64, 8, 2, 1, 6.0f, &gb, &rb);
+
+        TEST("swiglu_clamp", gk_swiglu_clamp(G, ga, gb, 3.0f),
+                             ggml_swiglu_clamp(R, ra, rb, 3.0f), 1e-5);
+        TEST("swiglu_clamp split", gk_swiglu_clamp(G, ga, NULL, 2.5f),
+                                   ggml_swiglu_clamp(R, ra, NULL, 2.5f), 1e-5);
+    }
+
+    // ---- rope from an offset, and with unrounded correction bounds -------
+    {
+        const int64_t hd = 64, nh = 4, nt = 6;
+        struct gk_tensor * gq; struct ggml_tensor * rq;
+        make_pair(hd, nh, nt, 2, 1.0f, &gq, &rq);
+
+        struct gk_tensor   * gpos = gk_new_tensor_1d(G, GK_TYPE_I32, nt);
+        struct ggml_tensor * rpos = ggml_new_tensor_1d(R, GGML_TYPE_I32, nt);
+        for (int i = 0; i < nt; ++i) {
+            ((int32_t *) gpos->data)[i] = 3 + i * 5;
+            ((int32_t *) rpos->data)[i] = 3 + i * 5;
+        }
+
+        TEST("rope offset",
+             gk_rope_set_offset(gk_rope_ext(G, gq, gpos, NULL, 32, GK_ROPE_TYPE_NORMAL, 0,
+                                10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), 16),
+             ggml_rope_set_offset(ggml_rope_ext(R, rq, rpos, NULL, 32, GGML_ROPE_TYPE_NORMAL, 0,
+                                10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), 16), 1e-4);
+
+        // the rotation flush against the end of the row
+        TEST("rope offset neox",
+             gk_rope_set_offset(gk_rope_ext(G, gq, gpos, NULL, 24, GK_ROPE_TYPE_NEOX, 0,
+                                10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), 40),
+             ggml_rope_set_offset(ggml_rope_ext(R, rq, rpos, NULL, 24, GGML_ROPE_TYPE_NEOX, 0,
+                                10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), 40), 1e-4);
+
+        struct gk_tensor   * gpos4 = gk_new_tensor_1d(G, GK_TYPE_I32, nt * 4);
+        struct ggml_tensor * rpos4 = ggml_new_tensor_1d(R, GGML_TYPE_I32, nt * 4);
+        for (int i = 0; i < nt * 4; ++i) {
+            ((int32_t *) gpos4->data)[i] = (i * 7) % 40;
+            ((int32_t *) rpos4->data)[i] = (i * 7) % 40;
+        }
+        int sect[4] = { 6, 5, 5, 0 };
+        TEST("rope offset mrope",
+             gk_rope_set_offset(gk_rope_multi(G, gq, gpos4, NULL, 32, sect, GK_ROPE_TYPE_MROPE, 0,
+                                10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f), 8),
+             ggml_rope_set_offset(ggml_rope_multi(R, rq, rpos4, NULL, 32, sect, GGML_ROPE_TYPE_MROPE, 0,
+                                10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f), 8), 1e-4);
+
+        // the inverse rotation, built forward as models that un-rotate do
+        TEST("rope back",
+             gk_rope_ext_back(G, gq, gpos, NULL, 64, GK_ROPE_TYPE_NORMAL, 0,
+                              10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f),
+             ggml_rope_ext_back(R, rq, rpos, NULL, 64, GGML_ROPE_TYPE_NORMAL, 0,
+                              10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), 1e-4);
+        TEST("rope back neox+offset",
+             gk_rope_set_offset(gk_rope_ext_back(G, gq, gpos, NULL, 24, GK_ROPE_TYPE_NEOX, 0,
+                              10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), 8),
+             ggml_rope_set_offset(ggml_rope_ext_back(R, rq, rpos, NULL, 24, GGML_ROPE_TYPE_NEOX, 0,
+                              10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), 8), 1e-4);
+        TEST("rope back mrope",
+             gk_rope_multi_back(G, gq, gpos4, NULL, 32, sect, GK_ROPE_TYPE_MROPE, 0,
+                              10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f),
+             ggml_rope_multi_back(R, rq, rpos4, NULL, 32, sect, GGML_ROPE_TYPE_MROPE, 0,
+                              10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f), 1e-4);
+        {
+            // and back after forward is where it started
+            struct gk_tensor * f = gk_rope_ext(G, gq, gpos, NULL, 64, GK_ROPE_TYPE_NORMAL, 0,
+                              10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            struct gk_tensor * b = gk_rope_ext_back(G, f, gpos, NULL, 64, GK_ROPE_TYPE_NORMAL, 0,
+                              10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            struct gk_cgraph * gg = gk_new_graph(G);
+            gk_build_forward_expand(gg, b);
+            gk_graph_compute(gg, g_threads);
+
+            g_checks++;
+            double worst = 0.0;
+            for (int64_t i = 0; i < gk_nelements(gq); ++i) {
+                worst = fmax(worst, fabs((double) ((float *) b->data)[i] - ((float *) gq->data)[i]));
+            }
+            printf("  %-22s %s (worst abs %.2g)\n", "rope back o forward", worst < 1e-5 ? "ok  " : "FAIL", worst);
+            g_fails += worst < 1e-5 ? 0 : 1;
+        }
+
+        // YaRN with a context small enough that the correction band falls
+        // inside the dimensions, so rounding its bounds or not shows
+        TEST("rope yarn rounded",
+             gk_rope_ext(G, gq, gpos, NULL, 64, GK_ROPE_TYPE_NORMAL, 48,
+                         10000.0f, 0.25f, 1.0f, 1.2f, 32.0f, 1.0f),
+             ggml_rope_ext(R, rq, rpos, NULL, 64, GGML_ROPE_TYPE_NORMAL, 48,
+                         10000.0f, 0.25f, 1.0f, 1.2f, 32.0f, 1.0f), 1e-4);
+        TEST("rope yarn unrounded",
+             gk_rope_set_truncate(gk_rope_ext(G, gq, gpos, NULL, 64, GK_ROPE_TYPE_NORMAL, 48,
+                         10000.0f, 0.25f, 1.0f, 1.2f, 32.0f, 1.0f), false),
+             ggml_rope_set_truncate(ggml_rope_ext(R, rq, rpos, NULL, 64, GGML_ROPE_TYPE_NORMAL, 48,
+                         10000.0f, 0.25f, 1.0f, 1.2f, 32.0f, 1.0f), false), 1e-4);
+
+        // and the two settings must not be the same answer, or the pair above
+        // proves nothing about the setting
+        {
+            struct gk_tensor * a = gk_rope_ext(G, gq, gpos, NULL, 64, GK_ROPE_TYPE_NORMAL, 48,
+                         10000.0f, 0.25f, 1.0f, 1.2f, 32.0f, 1.0f);
+            struct gk_tensor * b = gk_rope_set_truncate(
+                         gk_rope_ext(G, gq, gpos, NULL, 64, GK_ROPE_TYPE_NORMAL, 48,
+                         10000.0f, 0.25f, 1.0f, 1.2f, 32.0f, 1.0f), false);
+            struct gk_cgraph * gg = gk_new_graph(G);
+            gk_build_forward_expand(gg, a);
+            gk_build_forward_expand(gg, b);
+            gk_graph_compute(gg, g_threads);
+
+            g_checks++;
+            const bool differ = memcmp(a->data, b->data, gk_nbytes(a)) != 0;
+            printf("  %-22s %s\n", "rope yarn settings", differ ? "ok   (rounded != unrounded)"
+                                                                 : "FAIL: the setting changed nothing");
+            g_fails += differ ? 0 : 1;
+        }
+    }
+
+    // ---- top-k sparse attention mask ------------------------------------
+    {
+        const int64_t n_kv = 40, n_top = 6, n_pick = 10, n_blk = 4, n_extra = 3;
+        const int64_t ne1 = 3, ne2 = 2, ne3 = 2;
+
+        struct gk_tensor * gm16, * gm32; struct ggml_tensor * rm16, * rm32;
+        make_pair_f16(n_kv, ne1, 1, 1, 1.0f, &gm16, &rm16); // broadcast over ne2, ne3
+        make_pair(n_kv, 1, ne2, 1, 1.0f, &gm32, &rm32);     // broadcast over ne1, ne3
+
+        // picks and cells deliberately stray out of range on both ends
+        struct gk_tensor * gtk, * gbl, * gex; struct ggml_tensor * rtk, * rbl, * rex;
+        make_pair_i32_4d(n_top, ne1, ne2, ne3, -2, (int32_t) n_pick + 1, &gtk, &rtk);
+        make_pair_i32_4d(n_blk, n_pick, 1, 1, -1, (int32_t) n_kv + 3, &gbl, &rbl);
+        make_pair_i32_4d(n_extra, ne1, ne2, ne3, -1, (int32_t) n_kv + 1, &gex, &rex);
+
+        // a third of the picks are dead
+        struct gk_tensor * gsc; struct ggml_tensor * rsc;
+        make_pair(n_pick, ne1, ne2, ne3, 1.0f, &gsc, &rsc);
+        for (int64_t i = 0; i < gk_nelements(gsc); ++i) {
+            if (i % 3 == 1) {
+                ((float *) gsc->data)[i] = -INFINITY;
+                ((float *) rsc->data)[i] = -INFINITY;
+            }
+        }
+
+        {
+            struct gk_tensor   * go = gk_top_k_mask(G, gm16, gtk, gsc, gbl, gex);
+            struct ggml_tensor * ro = ggml_top_k_mask(R, rm16, rtk, rsc, rbl, rex);
+            run_both(go, ro);
+            compare_exact("top_k_mask f16 full", go, ro);
+        }
+        {
+            struct gk_tensor   * go = gk_top_k_mask(G, gm32, gtk, gsc, gbl, gex);
+            struct ggml_tensor * ro = ggml_top_k_mask(R, rm32, rtk, rsc, rbl, rex);
+            run_both(go, ro);
+            compare_exact("top_k_mask f32 full", go, ro);
+        }
+        {
+            // score alone: a pick is a cell, and there are n_pick of them
+            struct gk_tensor   * go = gk_top_k_mask(G, gm32, gtk, gsc, NULL, NULL);
+            struct ggml_tensor * ro = ggml_top_k_mask(R, rm32, rtk, rsc, NULL, NULL);
+            run_both(go, ro);
+            compare_exact("top_k_mask score", go, ro);
+        }
+        {
+            // nothing but the picks: every in-range pick is live and is a cell
+            struct gk_tensor * gtk2; struct ggml_tensor * rtk2;
+            make_pair_i32_4d(n_top, ne1, ne2, ne3, -3, (int32_t) n_kv + 2, &gtk2, &rtk2);
+            struct gk_tensor   * go = gk_top_k_mask(G, gm16, gtk2, NULL, NULL, NULL);
+            struct ggml_tensor * ro = ggml_top_k_mask(R, rm16, rtk2, NULL, NULL, NULL);
+            run_both(go, ro);
+            compare_exact("top_k_mask picks only", go, ro);
+        }
+        {
+            struct gk_tensor   * go = gk_top_k_mask(G, gm16, gtk, NULL, gbl, gex);
+            struct ggml_tensor * ro = ggml_top_k_mask(R, rm16, rtk, NULL, rbl, rex);
+            run_both(go, ro);
+            compare_exact("top_k_mask blocks", go, ro);
+        }
+    }
+
+    // ---- top_k where most of the row is a tie ---------------------------
+    //
+    // An indexer's scores early in a sequence: a few live values and -inf
+    // everywhere else, with k reaching past the live ones. Which of the equal
+    // ones are picked is part of what a model computes from them, so here the
+    // picks are compared exactly, in order.
+    {
+        struct gk_tensor * ga; struct ggml_tensor * ra;
+        make_pair(256, 12, 2, 1, 1.0f, &ga, &ra);
+        for (int64_t r = 0; r < 24; ++r) {
+            for (int64_t c = 0; c < 256; ++c) {
+                const bool live = c <= r / 2 || (r % 5 == 0 && c % 37 == 0);
+                const float v = live ? ((float *) ga->data)[r * 256 + c]
+                              : (r % 3 == 0 ? 0.5f : -INFINITY); // some rows tie on a finite value
+                ((float *) ga->data)[r * 256 + c] = v;
+                ((float *) ra->data)[r * 256 + c] = v;
+            }
+        }
+        for (int k = 1; k <= 64; k = k * 4 + 3) { // 1, 7, 31
+            struct gk_tensor   * go = gk_top_k(G, ga, k);
+            struct ggml_tensor * ro = ggml_top_k(R, ra, k);
+            run_both(go, ro);
+            char name[32];
+            snprintf(name, sizeof(name), "top_k ties k=%d", k);
+            compare_exact(name, go, ro);
+        }
+    }
+
+    // ---- the norm floor of l2_norm ---------------------------------------
+    {
+        // rows on both sides of the floor: eps is a bound on the norm, and a
+        // model that clips with this op puts it well inside the data
+        struct gk_tensor * ga; struct ggml_tensor * ra;
+        make_pair(32, 12, 3, 1, 0.5f, &ga, &ra);
+        TEST("l2_norm eps 2",    gk_l2_norm(G, ga, 2.0f),  ggml_l2_norm(R, ra, 2.0f),  1e-5);
+        TEST("l2_norm eps 1e-6", gk_l2_norm(G, ga, 1e-6f), ggml_l2_norm(R, ra, 1e-6f), 1e-5);
+    }
+
+    // ---- matmul with a weight scale -------------------------------------
+    //
+    // gk has no scaled matmul node: the scale is a multiply after the plain
+    // one, which is how the ggml layer lowers ggml_mul_mat_ext. The reference
+    // has the scale inside the op. Same numbers either way is the claim.
+    {
+        const int64_t K = 64, N = 20, T = 5;
+
+        struct gk_tensor * gw, * gx, * gsv, * gss; struct ggml_tensor * rw, * rx, * rsv, * rss;
+        make_pair(K, N, 1, 1, 1.0f, &gw, &rw);
+        make_pair(K, T, 1, 1, 1.0f, &gx, &rx);
+        make_pair(N, 1, 1, 1, 2.0f, &gsv, &rsv); // one per output row
+        make_pair(1, 1, 1, 1, 2.0f, &gss, &rss); // one for the weight
+
+        TEST("mul_mat_ext row scale", gk_mul(G, gk_mul_mat(G, gw, gx), gsv),
+                                      ggml_mul_mat_ext(R, rw, rx, rsv, NULL), 1e-4);
+        TEST("mul_mat_ext scalar",    gk_mul(G, gk_mul_mat(G, gw, gx), gss),
+                                      ggml_mul_mat_ext(R, rw, rx, rss, NULL), 1e-4);
+        // the activation-range hint does not enter the result
+        TEST("mul_mat_ext + hint",    gk_mul(G, gk_mul_mat(G, gw, gx), gsv),
+                                      ggml_mul_mat_ext(R, rw, rx, rsv, rss), 1e-4);
+        TEST("mul_mat_ext no scale",  gk_mul_mat(G, gw, gx),
+                                      ggml_mul_mat_ext(R, rw, rx, NULL, NULL), 1e-4);
+
+        // the two types that are stored normalised and need the scale
+        struct gk_tensor * gq; struct ggml_tensor * rq;
+        make_pair_quant(GK_TYPE_NVFP4, K, N, &gq, &rq);
+        TEST("mul_mat_ext nvfp4", gk_mul(G, gk_mul_mat(G, gq, gx), gsv),
+                                  ggml_mul_mat_ext(R, rq, rx, rsv, NULL), 2e-2);
+
+        struct gk_tensor * g8; struct ggml_tensor * r8;
+        make_pair_quant(GK_TYPE_F8_E4M3, K, N, &g8, &r8);
+        TEST("mul_mat_ext f8_e4m3", gk_mul(G, gk_mul_mat(G, g8, gx), gsv),
+                                    ggml_mul_mat_ext(R, r8, rx, rsv, NULL), 1e-4);
+    }
+
+    // ---- indirect matmul: empty slots, and the three scale shapes --------
+    {
+        const int64_t K = 32, N = 12, n_as = 5, n_used = 3, T = 6;
+
+        struct gk_tensor * gas, * gb, * gids; struct ggml_tensor * ras, * rb, * rids;
+        make_pair(K, N, n_as, 1, 1.0f, &gas, &ras);
+        make_pair(K, 1, T, 1, 1.0f, &gb, &rb);
+        make_pair_i32(n_used, T, -1, (int32_t) n_as - 1, &gids, &rids); // -1: no expert
+        // make sure both kinds of slot are present whatever the generator did
+        ((int32_t *) gids->data)[0] = -1; ((int32_t *) rids->data)[0] = -1;
+        ((int32_t *) gids->data)[1] =  2; ((int32_t *) rids->data)[1] =  2;
+
+        TEST("mul_mat_id empty slots", gk_mul_mat_id(G, gas, gb, gids),
+                                       ggml_mul_mat_id(R, ras, rb, rids), 1e-4);
+
+        struct gk_tensor * gs1, * gse, * gsce; struct ggml_tensor * rs1, * rse, * rsce;
+        make_pair(1, 1, 1, 1, 2.0f, &gs1, &rs1);      // per tensor
+        make_pair(n_as, 1, 1, 1, 2.0f, &gse, &rse);   // per expert
+        make_pair(N, n_as, 1, 1, 2.0f, &gsce, &rsce); // per channel per expert
+
+        TEST("mul_mat_id_ext scalar",
+             gk_mul(G, gk_mul_mat_id(G, gas, gb, gids), gs1),
+             ggml_mul_mat_id_ext(R, ras, rb, rids, rs1, NULL), 1e-4);
+        TEST("mul_mat_id_ext expert",
+             gk_mul_id(G, gk_mul_mat_id(G, gas, gb, gids), gk_reshape_2d(G, gse, 1, n_as), gids),
+             ggml_mul_mat_id_ext(R, ras, rb, rids, rse, NULL), 1e-4);
+        TEST("mul_mat_id_ext ch+expert",
+             gk_mul_id(G, gk_mul_mat_id(G, gas, gb, gids), gsce, gids),
+             ggml_mul_mat_id_ext(R, ras, rb, rids, rsce, NULL), 1e-4);
+        TEST("mul_mat_id_ext + hint",
+             gk_mul_id(G, gk_mul_mat_id(G, gas, gb, gids), gsce, gids),
+             ggml_mul_mat_id_ext(R, ras, rb, rids, rsce, rse), 1e-4);
+
+        // the per-expert bias: an empty slot gets nothing added
+        struct gk_tensor * ga, * gbias; struct ggml_tensor * ra, * rbias;
+        make_pair(N, n_used, T, 1, 1.0f, &ga, &ra);
+        make_pair(N, n_as, 1, 1, 1.0f, &gbias, &rbias);
+        TEST("add_id empty slots", gk_add_id(G, ga, gbias, gids),
+                                   ggml_add_id(R, ra, rbias, rids), 1e-6);
+    }
+
+    // ---- fused attention through a row index, with an indexed bias -------
+    {
+        const int64_t DK = 40, DV = 32, n_b = 7, nhq = 4, nhkv = 2, ns = 2;
+        const int64_t n_rows = 50, n_cols = 33, n_bins = 9;
+
+        struct gk_tensor * gq; struct ggml_tensor * rq;
+        make_pair(DK, n_b, nhq, ns, 1.0f, &gq, &rq);
+
+        // one K/V stream shared by both query streams; V positive, as above
+        struct gk_tensor * gk1, * gv1; struct ggml_tensor * rk1, * rv1;
+        make_pair_f16(DK, n_rows, nhkv, 1, 1.0f, &gk1, &rk1);
+        make_pair_f16(DV, n_rows, nhkv, 1, 1.0f, &gv1, &rv1);
+        for (int64_t i = 0; i < gk_nelements(gv1); ++i) {
+            ((gk_fp16_t *) gv1->data)[i] &= 0x7fff;
+            ((uint16_t *)  rv1->data)[i] &= 0x7fff;
+        }
+
+        // which row each mask column of each stream reads; -1 is a hole
+        struct gk_tensor * grows; struct ggml_tensor * rrows;
+        make_pair_i32(n_cols, ns, -1, (int32_t) n_rows - 1, &grows, &rrows);
+        ((int32_t *) grows->data)[0] = 7; ((int32_t *) rrows->data)[0] = 7; // never all holes
+
+        struct gk_tensor   * gm = gk_new_tensor_4d(G, GK_TYPE_F16, n_cols, n_b, 1, ns);
+        struct ggml_tensor * rm = ggml_new_tensor_4d(R, GGML_TYPE_F16, n_cols, n_b, 1, ns);
+        for (int64_t i = 0; i < n_cols * n_b * ns; ++i) {
+            const int64_t c = i % n_cols, r = (i / n_cols) % n_b;
+            const float v = c > 20 + r ? -INFINITY : frand() * 0.1f;
+            ((gk_fp16_t *) gm->data)[i] = gk_fp32_to_fp16(v);
+            ((uint16_t *)  rm->data)[i] = gk_fp32_to_fp16(v);
+        }
+
+        struct gk_tensor * gbias, * gbidx, * gsink; struct ggml_tensor * rbias, * rbidx, * rsink;
+        make_pair(n_bins, nhq, n_b * ns, 1, 1.0f, &gbias, &rbias);
+        make_pair_i32(n_cols, n_b * ns, 0, (int32_t) n_bins - 1, &gbidx, &rbidx);
+        make_pair(nhq, 1, 1, 1, 1.0f, &gsink, &rsink);
+
+        TEST("flash_attn rows",
+             gk_flash_attn_ext_rows(G, gq, gk1, gv1, gm, grows, 0.15f, 0.0f, 0.0f),
+             ggml_flash_attn_ext_rows(R, rq, rk1, rv1, rm, rrows, 0.15f, 0.0f, 0.0f), 5e-3);
+
+        {
+            struct gk_tensor   * go = gk_flash_attn_ext_rows(G, gq, gk1, gv1, gm, grows, 0.15f, 0.0f, 0.0f);
+            struct ggml_tensor * ro = ggml_flash_attn_ext_rows(R, rq, rk1, rv1, rm, rrows, 0.15f, 0.0f, 0.0f);
+            gk_flash_attn_ext_set_bias(go, gbias, gbidx);
+            ggml_flash_attn_ext_set_bias(ro, rbias, rbidx);
+            run_both(go, ro);
+            compare("flash_attn rows+bias", go, ro, 5e-3);
+        }
+        {
+            // everything at once, the hint included
+            struct gk_tensor   * go = gk_flash_attn_ext_rows(G, gq, gk1, gv1, gm, grows, 0.15f, 0.0f, 20.0f);
+            struct ggml_tensor * ro = ggml_flash_attn_ext_rows(R, rq, rk1, rv1, rm, rrows, 0.15f, 0.0f, 20.0f);
+            gk_flash_attn_ext_set_bias(go, gbias, gbidx);
+            ggml_flash_attn_ext_set_bias(ro, rbias, rbidx);
+            gk_flash_attn_ext_set_sinks(go, gsink);
+            ggml_flash_attn_ext_set_sinks(ro, rsink);
+            gk_flash_attn_ext_set_n_kv_max(go, 21);
+            ggml_flash_attn_ext_set_n_kv_max(ro, 21);
+            run_both(go, ro);
+            compare("flash_attn rows+all", go, ro, 5e-3);
+        }
+        {
+            // the bias without the row index: K and V a stream per query stream
+            struct gk_tensor * gk2, * gv2; struct ggml_tensor * rk2, * rv2;
+            make_pair_f16(DK, n_cols, nhkv, ns, 1.0f, &gk2, &rk2);
+            make_pair_f16(DV, n_cols, nhkv, ns, 1.0f, &gv2, &rv2);
+            for (int64_t i = 0; i < gk_nelements(gv2); ++i) {
+                ((gk_fp16_t *) gv2->data)[i] &= 0x7fff;
+                ((uint16_t *)  rv2->data)[i] &= 0x7fff;
+            }
+            struct gk_tensor   * go = gk_flash_attn_ext(G, gq, gk2, gv2, gm, 0.15f, 0.0f, 0.0f);
+            struct ggml_tensor * ro = ggml_flash_attn_ext(R, rq, rk2, rv2, rm, 0.15f, 0.0f, 0.0f);
+            gk_flash_attn_ext_set_bias(go, gbias, gbidx);
+            ggml_flash_attn_ext_set_bias(ro, rbias, rbidx);
+            run_both(go, ro);
+            compare("flash_attn bias", go, ro, 5e-3);
+
+            // sinks set, replaced, and taken away again
+            struct gk_tensor   * go2 = gk_flash_attn_ext(G, gq, gk2, gv2, gm, 0.15f, 0.0f, 0.0f);
+            struct ggml_tensor * ro2 = ggml_flash_attn_ext(R, rq, rk2, rv2, rm, 0.15f, 0.0f, 0.0f);
+            gk_flash_attn_ext_set_sinks(go2, gsink);
+            ggml_flash_attn_ext_set_sinks(ro2, rsink);
+            gk_flash_attn_ext_set_sinks(go2, gsink);
+            ggml_flash_attn_ext_set_sinks(ro2, rsink);
+            run_both(go2, ro2);
+            compare("flash_attn set_sinks", go2, ro2, 5e-3);
+
+            struct gk_tensor   * go3 = gk_flash_attn_ext(G, gq, gk2, gv2, gm, 0.15f, 0.0f, 0.0f);
+            struct ggml_tensor * ro3 = ggml_flash_attn_ext(R, rq, rk2, rv2, rm, 0.15f, 0.0f, 0.0f);
+            gk_flash_attn_ext_set_sinks(go3, gsink);
+            ggml_flash_attn_ext_set_sinks(ro3, rsink);
+            gk_flash_attn_ext_set_sinks(go3, NULL);
+            ggml_flash_attn_ext_set_sinks(ro3, NULL);
+            run_both(go3, ro3);
+            compare("flash_attn sinks off", go3, ro3, 5e-3);
+        }
+    }
+
+    // ---- the delta rule with a replay in front --------------------------
+    {
+        const int64_t S = 8, H = 3, T = 5, NS = 2, NP = 4;
+
+        struct gk_tensor * gq, * gk2, * gv2, * gb2, * gs2, * gg1, * ggv;
+        struct ggml_tensor * rq, * rk2, * rv2, * rb2, * rs2, * rg1, * rgv;
+        make_pair(S, H, T, NS, 0.5f, &gq, &rq);
+        make_pair(S, H, T, NS, 0.5f, &gk2, &rk2);
+        make_pair(S, H, T, NS, 0.5f, &gv2, &rv2);
+        make_pair(1, H, T, NS, 0.5f, &gb2, &rb2);
+        make_pair(S, S, H, NS, 0.3f, &gs2, &rs2);
+        make_pair(1, H, T, NS, 1.0f, &gg1, &rg1);
+        make_pair(S, H, T, NS, 1.0f, &ggv, &rgv);
+        make_nonpositive(gg1, rg1);
+        make_nonpositive(ggv, rgv);
+
+        struct gk_tensor * gpk, * gpv, * gpgb1, * gpgbv;
+        struct ggml_tensor * rpk, * rpv, * rpgb1, * rpgbv;
+        make_pair(S, H, NP, NS, 0.5f, &gpk, &rpk);
+        make_pair(S, H, NP, NS, 0.5f, &gpv, &rpv);
+        make_pair(1, H, 2 * NP, NS, 0.5f, &gpgb1, &rpgb1); // gates, then betas
+        make_pair(S, H, 2 * NP, NS, 0.5f, &gpgbv, &rpgbv);
+        // the gate rows have to decay; the beta rows are left as they are
+        for (int64_t s = 0; s < NS; ++s) {
+            for (int64_t t = 0; t < NP; ++t) {
+                for (int64_t h = 0; h < H; ++h) {
+                    const int64_t i1 = (s * 2 * NP + t) * H + h;
+                    float * g1 = (float *) gpgb1->data + i1, * r1 = (float *) rpgb1->data + i1;
+                    *g1 = -fabsf(*g1); *r1 = *g1;
+                    for (int64_t c = 0; c < S; ++c) {
+                        float * gvv = (float *) gpgbv->data + i1 * S + c;
+                        float * rvv = (float *) rpgbv->data + i1 * S + c;
+                        *gvv = -fabsf(*gvv); *rvv = *gvv;
+                    }
+                }
+            }
+        }
+
+        // a different number of pending tokens per sequence, none included
+        struct gk_tensor   * gnr = gk_new_tensor_1d(G, GK_TYPE_I32, NS);
+        struct ggml_tensor * rnr = ggml_new_tensor_1d(R, GGML_TYPE_I32, NS);
+        ((int32_t *) gnr->data)[0] = 3; ((int32_t *) gnr->data)[1] = 0;
+        ((int32_t *) rnr->data)[0] = 3; ((int32_t *) rnr->data)[1] = 0;
+
+        TEST("gdn_ext plain",
+             gk_gated_delta_net_ext(G, gq, gk2, gv2, gg1, gb2, gs2, NULL, NULL, NULL, NULL, false),
+             ggml_gated_delta_net_ext(R, rq, rk2, rv2, rg1, rb2, rs2, NULL, NULL, NULL, NULL, false), 1e-4);
+        TEST("gdn_ext replay",
+             gk_gated_delta_net_ext(G, gq, gk2, gv2, gg1, gb2, gs2, gpk, gpv, gpgb1, gnr, false),
+             ggml_gated_delta_net_ext(R, rq, rk2, rv2, rg1, rb2, rs2, rpk, rpv, rpgb1, rnr, false), 1e-4);
+        TEST("gdn_ext replay keep",
+             gk_gated_delta_net_ext(G, gq, gk2, gv2, gg1, gb2, gs2, gpk, gpv, gpgb1, gnr, true),
+             ggml_gated_delta_net_ext(R, rq, rk2, rv2, rg1, rb2, rs2, rpk, rpv, rpgb1, rnr, true), 1e-4);
+
+        ((int32_t *) gnr->data)[1] = 4; ((int32_t *) rnr->data)[1] = 4; // all of them
+        TEST("gdn_ext replay kda",
+             gk_gated_delta_net_ext(G, gq, gk2, gv2, ggv, gb2, gs2, gpk, gpv, gpgbv, gnr, false),
+             ggml_gated_delta_net_ext(R, rq, rk2, rv2, rgv, rb2, rs2, rpk, rpv, rpgbv, rnr, false), 1e-4);
+        TEST("gdn_ext kda keep",
+             gk_gated_delta_net_ext(G, gq, gk2, gv2, ggv, gb2, gs2, gpk, gpv, gpgbv, gnr, true),
+             ggml_gated_delta_net_ext(R, rq, rk2, rv2, rgv, rb2, rs2, rpk, rpv, rpgbv, rnr, true), 1e-4);
+    }
+
+    // ---- hyper-connections: the gated collapse, the identity mix ---------
+    {
+        const int64_t n_embd = 24, hc = 4, nt = 5;
+
+        struct gk_tensor * gx, * gg; struct ggml_tensor * rx, * rg;
+        make_pair(n_embd, hc, nt, 1, 1.0f, &gx, &rx);
+        make_pair(n_embd, hc, nt, 1, 3.0f, &gg, &rg);
+        TEST("dsv4_hc_pre_gated", gk_dsv4_hc_pre_gated(G, gx, gg, 0.5f),
+                                  ggml_dsv4_hc_pre_gated(R, rx, rg, 0.5f), 1e-5);
+
+        struct gk_tensor * gw; struct ggml_tensor * rw;
+        make_pair(hc, nt, 1, 1, 1.0f, &gw, &rw);
+        TEST("dsv4_hc_pre", gk_dsv4_hc_pre(G, gx, gw), ggml_dsv4_hc_pre(R, rx, rw), 1e-5);
+
+        struct gk_tensor * gy, * gpost; struct ggml_tensor * ry, * rpost;
+        make_pair(n_embd, nt, 1, 1, 1.0f, &gy, &ry);
+        make_pair(hc, nt, 1, 1, 1.0f, &gpost, &rpost);
+        TEST("dsv4_hc_post no comb", gk_dsv4_hc_post(G, gy, gx, gpost, NULL),
+                                     ggml_dsv4_hc_post(R, ry, rx, rpost, NULL), 1e-5);
+    }
+
+    // ---- the state-space scan keeping more than its final state ----------
+    {
+        const int64_t d_state = 16, head_dim = 8, n_head = 4, n_tok = 6, n_seqs = 2;
+
+        struct gk_tensor * gs, * gx, * gdt, * gA, * gB, * gC;
+        struct ggml_tensor * rs, * rx, * rdt, * rA, * rB, * rC;
+        make_pair(d_state, head_dim, n_head, n_seqs, 1.0f, &gs, &rs);
+        make_pair(head_dim, n_head, n_tok, n_seqs, 1.0f, &gx, &rx);
+        make_pair(n_head, n_tok, n_seqs, 1, 1.0f, &gdt, &rdt);
+        make_pair(1, n_head, 1, 1, 1.0f, &gA, &rA);
+        make_pair(d_state, 1, n_tok, n_seqs, 1.0f, &gB, &rB);
+        make_pair(d_state, 1, n_tok, n_seqs, 1.0f, &gC, &rC);
+        make_nonpositive(gA, rA); // a decay, so six tokens stay bounded
+
+        struct gk_tensor   * gids = gk_new_tensor_1d(G, GK_TYPE_I32, n_seqs);
+        struct ggml_tensor * rids = ggml_new_tensor_1d(R, GGML_TYPE_I32, n_seqs);
+        ((int32_t *) gids->data)[0] = 1; ((int32_t *) gids->data)[1] = 0;
+        ((int32_t *) rids->data)[0] = 1; ((int32_t *) rids->data)[1] = 0;
+
+        TEST("ssm_scan K 3", gk_ssm_scan(G, gs, gx, gdt, gA, gB, gC, gids, 3),
+                             ggml_ssm_scan(R, rs, rx, rdt, rA, rB, rC, rids, 3), 1e-3);
+        TEST("ssm_scan K 6", gk_ssm_scan(G, gs, gx, gdt, gA, gB, gC, gids, 6),
+                             ggml_ssm_scan(R, rs, rx, rdt, rA, rB, rC, rids, 6), 1e-3);
+    }
+
+    // ---- internal ops: custom nodes known by name ------------------------
+    {
+        struct gk_tensor * gx, * gy; struct ggml_tensor * rx, * ry;
+        make_pair(37, 5, 3, 1, 1.0f, &gx, &rx);
+        make_pair(37, 5, 3, 1, 1.0f, &gy, &ry);
+
+        struct gk_tensor   * gargs[2] = { gx, gy };
+        struct ggml_tensor * rargs[2] = { rx, ry };
+        struct gk_tensor   * go = gk_internal(GK_TYPE_F32, 37, 5, 3, 1, gargs, 2, "ggml_internal_saxpy");
+        struct ggml_tensor * ro = ref_internal(GGML_TYPE_F32, 37, 5, 3, 1, rargs, 2, "ggml_internal_saxpy");
+        gk_set_op_params_f32(go, 8, -1.75f);
+        { const float a = -1.75f; memcpy((int32_t *) ro->op_params + GGML_INTERNAL_OP_PARAMS, &a, sizeof(a)); }
+        run_both(go, ro);
+        compare("internal saxpy", go, ro, 1e-6);
+
+        // the cells a top-k sparse attention reads, as a list and as its mask
+        const int64_t n_kv = 40, n_top = 6, n_pick = 10, n_blk = 4, n_extra = 3;
+        const int64_t ne1 = 7, ne2 = 2, ne3 = 2; // 7: the last group is short
+
+        struct gk_tensor * gtk, * gbl, * gex, * gsc; struct ggml_tensor * rtk, * rbl, * rex, * rsc;
+        make_pair_i32_4d(n_top, ne1, ne2, ne3, -2, (int32_t) n_pick + 1, &gtk, &rtk);
+        make_pair_i32_4d(n_blk, n_pick, 1, 1, -1, (int32_t) n_kv + 3, &gbl, &rbl);
+        make_pair_i32_4d(n_extra, ne1, ne2, ne3, -1, (int32_t) n_kv + 1, &gex, &rex);
+        make_pair(n_pick, ne1, ne2, ne3, 1.0f, &gsc, &rsc);
+        for (int64_t i = 0; i < gk_nelements(gsc); ++i) {
+            if (i % 3 == 1) {
+                ((float *) gsc->data)[i] = -INFINITY;
+                ((float *) rsc->data)[i] = -INFINITY;
+            }
+        }
+
+        static const struct { const char * name; int type; bool blocks; bool score; bool extra; } plain[] = {
+            { "top_k_rows list",      0, true,  true,  true  },
+            { "top_k_rows mask f32",  1, true,  true,  true  },
+            { "top_k_rows mask f16",  2, true,  false, true  },
+            { "top_k_rows no blocks", 0, false, true,  false },
+        };
+        for (size_t v = 0; v < sizeof(plain) / sizeof(plain[0]); ++v) {
+            const enum gk_type gt = plain[v].type == 0 ? GK_TYPE_I32
+                                  : plain[v].type == 1 ? GK_TYPE_F32 : GK_TYPE_F16;
+            const int64_t nb    = plain[v].blocks ? n_blk : 1;
+            const int64_t n_res = n_top * nb + (plain[v].extra ? n_extra : 0) + 2; // 2 spare
+
+            struct gk_tensor   * ga[4] = { gtk, plain[v].score ? gsc : NULL,
+                                           plain[v].blocks ? gbl : NULL, plain[v].extra ? gex : NULL };
+            struct ggml_tensor * ra[4] = { rtk, plain[v].score ? rsc : NULL,
+                                           plain[v].blocks ? rbl : NULL, plain[v].extra ? rex : NULL };
+
+            struct gk_tensor   * g = gk_internal(gt, n_res, ne1, ne2, ne3, ga, 4, "ggml_internal_top_k_rows");
+            struct ggml_tensor * r = ref_internal((enum ggml_type) gt, n_res, ne1, ne2, ne3, ra, 4,
+                                                  "ggml_internal_top_k_rows");
+            gk_set_op_params_i32(g, 8, (int32_t) n_kv);
+            gk_set_op_params_i32(g, 9, 0);
+            ((int32_t *) r->op_params)[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) n_kv;
+            ((int32_t *) r->op_params)[GGML_INTERNAL_OP_PARAMS + 1] = 0;
+            run_both(g, r);
+            compare_exact(plain[v].name, g, r);
+        }
+
+        // grouped: one list per 4 rows, or each row's view of that list
+        const int64_t n_group = 4, n_grp1 = (ne1 + n_group - 1) / n_group;
+        for (int v = 0; v < 3; ++v) {
+            const enum gk_type gt = v == 0 ? GK_TYPE_I32 : v == 1 ? GK_TYPE_F32 : GK_TYPE_F16;
+            const int64_t n_res  = n_pick * n_blk + n_group * n_extra;
+            const int64_t rows   = v == 0 ? n_grp1 : n_grp1 * n_group;
+
+            struct gk_tensor   * ga[4] = { gtk, gsc, gbl, gex };
+            struct ggml_tensor * ra[4] = { rtk, rsc, rbl, rex };
+
+            struct gk_tensor   * g = gk_internal(gt, n_res, rows, ne2, ne3, ga, 4, "ggml_internal_top_k_rows");
+            struct ggml_tensor * r = ref_internal((enum ggml_type) gt, n_res, rows, ne2, ne3, ra, 4,
+                                                  "ggml_internal_top_k_rows");
+            gk_set_op_params_i32(g, 8, (int32_t) n_kv);
+            gk_set_op_params_i32(g, 9, (int32_t) n_group);
+            ((int32_t *) r->op_params)[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) n_kv;
+            ((int32_t *) r->op_params)[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) n_group;
+            run_both(g, r);
+            compare_exact(v == 0 ? "top_k_rows grouped list"
+                        : v == 1 ? "top_k_rows grouped f32" : "top_k_rows grouped f16", g, r);
+        }
+
+        // and a name nobody knows is declined, not evaluated
+        {
+            struct gk_tensor * g = gk_internal(GK_TYPE_F32, 37, 5, 3, 1, gargs, 2, "ggml_internal_nonesuch");
+            struct gk_tensor * k = gk_internal(GK_TYPE_F32, 37, 5, 3, 1, gargs, 2, "ggml_internal_saxpy");
+            gk_backend_t cpu = gk_backend_cpu_init(1);
+
+            g_checks++;
+            const bool ok = !gk_backend_supports_op(cpu, g) && gk_backend_supports_op(cpu, k) &&
+                            !gk_cpu_supports_node(g) && gk_op_is_cpu_only_variant(k);
+            printf("  %-22s %s\n", "internal op probe", ok ? "ok   (unknown name declined)"
+                                                            : "FAIL: wrong answer for a named op");
+            g_fails += ok ? 0 : 1;
+
+            gk_backend_free(cpu);
+        }
+    }
+
+    // ---- FP8 E4M3 -------------------------------------------------------
+    {
+        const struct gk_type_traits   * gt = gk_get_type_traits(GK_TYPE_F8_E4M3);
+        const struct ggml_type_traits * rt = ggml_get_type_traits(GGML_TYPE_F8_E4M3);
+
+        g_checks++;
+        printf("  %-22s ", "f8_e4m3 traits");
+        if (strcmp(gt->name, rt->type_name) != 0 || gt->blck_size != rt->blck_size ||
+            gt->type_size != rt->type_size || gt->is_quantized != rt->is_quantized ||
+            (int) GK_TYPE_F8_E4M3 != (int) GGML_TYPE_F8_E4M3) {
+            printf("FAIL: name/geometry/id differ\n");
+            g_fails++;
+        } else {
+            printf("ok   (%s, id %d, %zu byte)\n", gt->name, (int) GK_TYPE_F8_E4M3, gt->type_size);
+        }
+
+        // every code there is, decoded
+        uint8_t codes[256];
+        float gf[256], rf[256];
+        for (int i = 0; i < 256; ++i) {
+            codes[i] = (uint8_t) i;
+        }
+        gt->to_float(codes, gf, 256);
+        rt->to_float(codes, rf, 256);
+
+        g_checks++;
+        int bad = 0;
+        for (int i = 0; i < 256; ++i) {
+            const bool same = (isnan(gf[i]) && isnan(rf[i])) || memcmp(&gf[i], &rf[i], sizeof(float)) == 0;
+            bad += same ? 0 : 1;
+        }
+        printf("  %-22s %s (%d/256 codes differ)\n", "f8_e4m3 decode", bad ? "FAIL" : "ok  ", bad);
+        g_fails += bad ? 1 : 0;
+
+        // and a spread of floats encoded: the codes' own values, their
+        // midpoints (ties), the subnormal band, saturation, and the specials
+        enum { N_ENC = 256 * 3 + 20000 + 8 };
+        float   * src = (float *) malloc(N_ENC * sizeof(float));
+        uint8_t * ge  = (uint8_t *) malloc(N_ENC);
+        uint8_t * re  = (uint8_t *) malloc(N_ENC);
+        int n = 0;
+        for (int i = 0; i < 256; ++i) {
+            if (isnan(gf[i])) {
+                continue;
+            }
+            const float next = gf[(i & 0x7f) == 0x7e ? i : i + 1];
+            src[n++] = gf[i];
+            src[n++] = 0.5f * (gf[i] + (isnan(next) ? gf[i] : next));
+            src[n++] = nextafterf(gf[i], 1000.0f);
+        }
+        for (int i = 0; i < 20000; ++i) {
+            const float u = frand();
+            const float m = i % 4 == 0 ? 0.02f : i % 4 == 1 ? 1.0f : i % 4 == 2 ? 30.0f : 600.0f;
+            src[n++] = u * m;
+        }
+        src[n++] = 0.0f;       src[n++] = -0.0f;
+        src[n++] = INFINITY;   src[n++] = -INFINITY;
+        src[n++] = NAN;        src[n++] = 448.0f;
+        src[n++] = 1e-9f;      src[n++] = -464.0f;
+
+        gt->from_float(src, ge, n);
+        rt->from_float_ref(src, re, n);
+
+        g_checks++;
+        bad = 0;
+        int first = -1;
+        for (int i = 0; i < n; ++i) {
+            if (ge[i] != re[i]) {
+                bad++;
+                if (first < 0) {
+                    first = i;
+                }
+            }
+        }
+        if (bad) {
+            printf("  %-22s FAIL: %d/%d differ, first %g -> 0x%02x vs 0x%02x\n", "f8_e4m3 encode",
+                   bad, n, (double) src[first], ge[first], re[first]);
+            g_fails++;
+        } else {
+            printf("  %-22s ok   (%d values, exact)\n", "f8_e4m3 encode", n);
+        }
+
+        free(src); free(ge); free(re);
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc > 1) {
         g_threads = atoi(argv[1]);
@@ -1334,6 +2113,7 @@ int main(int argc, char ** argv) {
     test_attention_ext();
     test_recurrent();
     test_block();
+    test_new_forms();
 
     ggml_free(R);
     gk_free(G);

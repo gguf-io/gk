@@ -2597,9 +2597,36 @@ static __device__ __forceinline__ void gk_cu_mma_f16(float (&d)[4], const int (&
 // spent against a tensor-core instruction rather than against sixteen FFMAs,
 // and it dominates. Whether the eight can be read as one word is decided on
 // the host, once per launch, and passed in.
+// Eight f8_e4m3 bytes as eight halves. Every e4m3 value is a half exactly -
+// its range is 2^-9 to 448 and it has three mantissa bits - so this loses
+// nothing. `al` is the row alignment: one 8-byte word when it allows, two of
+// four otherwise. Never more than the eight bytes, which is why this type does
+// not share the 16-byte loads below: its run is half the width of theirs.
+static __device__ __forceinline__ int4 gk_cu_f8_load8_half(const char * p, int al) {
+    __align__(8) uint32_t w[2];
+    if (al >= 8) {
+        const uint2 v = *(const uint2 *) p;
+        w[0] = v.x; w[1] = v.y;
+    } else {
+        w[0] = ((const uint32_t *) p)[0];
+        w[1] = ((const uint32_t *) p)[1];
+    }
+    const uint8_t * u = (const uint8_t *) w;
+
+    __align__(16) __half h[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        h[i] = __float2half(gk_cu_f8e4m3(u[i]));
+    }
+    return *(const int4 *) h;
+}
+
 static __device__ __forceinline__ int4 gk_cu_pack8_half(const char * p, int type) {
     if (type == GKT_F16) {
         return *(const int4 *) p;
+    }
+    if (type == GKT_F8_E4M3) {
+        return gk_cu_f8_load8_half(p, 16);
     }
 
     __align__(16) __half h[8];
@@ -2630,6 +2657,9 @@ static __device__ __forceinline__ int4 gk_cu_pack8_half(const char * p, int type
 // above; the narrower ones read the run as two 8-byte or four 4-byte words
 // and widen it the same way.
 static __device__ __forceinline__ int4 gk_cu_load8_half(const char * p, int type, int al) {
+    if (type == GKT_F8_E4M3) {
+        return gk_cu_f8_load8_half(p, al);
+    }
     if (al >= 16) {
         return gk_cu_pack8_half(p, type);
     }
@@ -2956,9 +2986,10 @@ void gk_cu_k_mul_mat_mma_f16(gk_tview a, gk_tview b, gk_tview_mut d,
                     __align__(16) __half h[8];                                       \
                     _Pragma("unroll")                                                \
                     for (int j = 0; j < 8; ++j) {                                    \
-                        h[j] = (k + j < k_end)                                       \
+                        h[j] = (k + j >= k_end) ? __float2half(0.0f)                 \
+                             : a.type == GKT_F16                                     \
                              ? *(const __half *) (row + (k + j) * a.nb[0])           \
-                             : __float2half(0.0f);                                   \
+                             : __float2half(gk_cu_get(a, k + j, m, a2, a3));         \
                     }                                                                \
                     pa[i] = *(const int4 *) h;                                       \
                 }                                                                    \
@@ -3498,7 +3529,17 @@ static __host__ __forceinline__ bool gk_cuda_mma_f16_supported(const struct gk_t
     // mantissa), so the kernel never sees the difference. Before this a bf16
     // text encoder - LTX-2.5's Gemma 4 - ran on the float tile at a tenth of
     // the throughput.
-    if ((int) dst->src[0]->type != GK_TYPE_F16 && (int) dst->src[0]->type != GK_TYPE_BF16) {
+    //
+    // f8_e4m3 rides it the same way, and for it the conversion is exact: every
+    // e4m3 value is a half. Its weight scale is a multiply on the result, a
+    // node of its own, so the tile sees a plain f16 matmul.
+    if ((int) dst->src[0]->type != GK_TYPE_F16 && (int) dst->src[0]->type != GK_TYPE_BF16 &&
+        (int) dst->src[0]->type != GK_TYPE_F8_E4M3) {
+        return false;
+    }
+    // `GK_MM_F8_F16=0` keeps f8_e4m3 weights on the float kernels: the tile
+    // rounds the activations to half, which the float kernels do not.
+    if ((int) dst->src[0]->type == GK_TYPE_F8_E4M3 && gk_cu_env_int("GK_MM_F8_F16", 1) == 0) {
         return false;
     }
     if (gk_get_op_params_i32(dst, 0) == GK_PREC_F32) {
@@ -7734,6 +7775,16 @@ static __global__ void gk_cu_k_mul_mat_id(gk_tview as, gk_tview b, gk_tview ids,
     // [k, n_slots, n_tok]: a row per slot
     const int64_t ib = is % b.ne[1];
 
+    // A negative id is a slot with no expert in it: its row is zeros, and
+    // nothing is read through the id. The id is the block's, so the whole
+    // block leaves together.
+    if (expert < 0) {
+        if (threadIdx.x == 0) {
+            gk_cu_set(d, i0, is, it, 0, 0.0f);
+        }
+        return;
+    }
+
     float acc[1] = { 0.0f };
 
     for (int64_t kk = threadIdx.x; kk < k_len; kk += blockDim.x) {
@@ -9215,6 +9266,257 @@ static __global__ void gk_cu_k_flash_attn_vec(gk_tview q, gk_tview k, gk_tview v
     }
 }
 
+// The sparse forms of the op: the columns a query walks are not the cache's
+// rows in order but a list of them, and a relative-position bias may join the
+// mask.
+//
+//   kv_rows    [n_cols, n_stream] i32: which K/V row column `ic` of a stream
+//              stands for, or a negative for a column with nothing behind it.
+//              K and V are then one stream that every query stream reads.
+//   bias       [n_bins, n_head, n_batch * n_stream] f32, looked up through
+//   bias_idxs  [n_cols, n_batch * n_stream] i32: a bucket per (column, query).
+//
+// The structure is the lane-per-position kernel's above - a tile of scores at
+// a time, the accumulator striped across the block in registers, slices and
+// the same merge when the row count alone will not fill the device - with the
+// position going through the list on its way to K and V. It is its own kernel
+// rather than two more arguments to that one so the dense path, which every
+// other model spends its attention in, does not carry the indirection.
+//
+// What the CPU pass does per column, in its order: mask plus bias, times the
+// head's slope; -inf drops the column, and so does a negative row.
+struct gk_cu_fa_sparse {
+    const char * kv_rows;    // NULL: column ic is cache row ic
+    int64_t      kv_rows_nb1;
+    const char * bias;       // NULL: no bias
+    int64_t      bias_nb1;
+    int64_t      bias_nb2;
+    int64_t      n_bins;
+    const char * bias_idxs;
+    int64_t      bias_idxs_nb1;
+    int64_t      n_cols;
+};
+
+template <bool F16>
+static __global__ void gk_cu_k_flash_attn_sparse(gk_tview q, gk_tview k, gk_tview v,
+                                                 gk_tview mask, bool has_mask,
+                                                 const float * sinks, gk_tview_mut d,
+                                                 float scale, float max_bias, float logit_softcap,
+                                                 int64_t n_head_log2,
+                                                 int64_t rk2, int64_t rk3, int64_t rv2, int64_t rv3,
+                                                 gk_cu_fa_sparse sp,
+                                                 float * part_vkq, float * part_ms, int n_split) {
+    constexpr int NACC = GK_CUDA_FA_MAX_DV / GK_CU_FA_BLOCK;
+
+    __shared__ float sq[GK_CUDA_FA_MAX_DK];
+    __shared__ float stile[GK_CU_FA_BLOCK];
+    __shared__ float reduce[GK_CU_FA_BLOCK / GK_WARP_SIZE];
+
+    const int64_t DK = k.ne[0];
+    const int64_t DV = v.ne[0];
+
+    const int64_t ir  = blockIdx.x;
+    const int64_t iq1 = ir % q.ne[1];
+    const int64_t iq2 = (ir / q.ne[1]) % q.ne[2];
+    const int64_t iq3 = ir / (q.ne[1] * q.ne[2]);
+
+    const int64_t n_kv   = k.ne[1];
+    const int64_t n_cols = sp.n_cols;
+    const int64_t per    = (n_cols + n_split - 1) / n_split;
+    const int64_t ic0    = (int64_t) blockIdx.y * per;
+    const int64_t ic1    = ic0 + per < n_cols ? ic0 + per : n_cols;
+
+    if (ic0 >= n_cols) {
+        if (part_ms != NULL && threadIdx.x == 0) {
+            const int64_t slot = (ir * n_split + blockIdx.y) * 2;
+            part_ms[slot + 0] = -INFINITY;
+            part_ms[slot + 1] = 0.0f;
+        }
+        return;
+    }
+
+    const int64_t ik2 = iq2 / rk2, ik3 = iq3 / rk3;
+    const int64_t iv2 = iq2 / rv2, iv3 = iq3 / rv3;
+
+    const float slope = gk_cu_alibi_slope(max_bias, iq2, n_head_log2);
+
+    const char * kbase = k.data + ik2 * k.nb[2] + ik3 * k.nb[3];
+    const char * vbase = v.data + iv2 * v.nb[2] + iv3 * v.nb[3];
+
+    // this stream's row list
+    const int32_t * rows = sp.kv_rows == NULL ? NULL
+        : (const int32_t *) (sp.kv_rows + iq3 * sp.kv_rows_nb1);
+
+    // the bias of this query and head; the queries of all streams are
+    // flattened along dimension 2
+    const int64_t   iqf      = iq3 * q.ne[1] + iq1;
+    const float *   bias_row = sp.bias == NULL ? NULL
+        : (const float *) (sp.bias + iqf * sp.bias_nb2 + iq2 * sp.bias_nb1);
+    const int32_t * bins     = sp.bias == NULL ? NULL
+        : (const int32_t *) (sp.bias_idxs + iqf * sp.bias_idxs_nb1);
+
+    for (int64_t i = threadIdx.x; i < DK; i += blockDim.x) {
+        sq[i] = gk_cu_get(q, i, iq1, iq2, iq3);
+    }
+
+    float acc[NACC];
+#pragma unroll
+    for (int a = 0; a < NACC; ++a) {
+        acc[a] = 0.0f;
+    }
+
+    float M = -INFINITY;
+    float S = 0.0f;
+
+    for (int64_t t0 = ic0; t0 < ic1; t0 += GK_CU_FA_BLOCK) {
+        __syncthreads(); // sq on the first pass, last tile's stile after that
+
+        const int64_t ic = t0 + threadIdx.x;
+
+        float s = -INFINITY;
+        if (ic < ic1) {
+            float mv   = 0.0f;
+            bool  dead = false;
+            if (has_mask) {
+                mv = gk_cu_get(mask, ic, iq1, iq2 % mask.ne[2], iq3 % mask.ne[3]);
+            }
+            if (bias_row != NULL) {
+                // The CPU pass asserts the bucket is in range. Here an
+                // out-of-range one drops the column rather than read past the
+                // table.
+                const int32_t bin = bins[ic];
+                if (bin < 0 || bin >= sp.n_bins) {
+                    dead = true;
+                } else {
+                    mv += bias_row[bin];
+                }
+            }
+            mv  *= slope;
+            dead = dead || mv == -INFINITY;
+
+            // a column with no row behind it is as good as masked
+            const int64_t ik1 = rows != NULL ? (int64_t) rows[ic] : ic;
+            dead = dead || ik1 < 0 || ik1 >= n_kv;
+
+            if (!dead) {
+                float part = 0.0f;
+                if (F16) {
+                    const __half * krow = (const __half *) (kbase + ik1 * k.nb[1]);
+                    int64_t i = 0;
+                    for (; i + 1 < DK; i += 2) {
+                        const float2 k2 = __half22float2(*(const __half2 *) (krow + i));
+                        part += sq[i] * k2.x + sq[i + 1] * k2.y;
+                    }
+                    for (; i < DK; ++i) {
+                        part += sq[i] * __half2float(krow[i]);
+                    }
+                } else {
+                    for (int64_t i = 0; i < DK; ++i) {
+                        part += sq[i] * gk_cu_get(k, i, ik1, ik2, ik3);
+                    }
+                }
+                s = part * scale;
+                if (logit_softcap != 0.0f) {
+                    s = logit_softcap * tanhf(s);
+                }
+                s += mv;
+            }
+        }
+        stile[threadIdx.x] = s;
+        __syncthreads();
+
+        const float tile_max = gk_cu_block_max(s, reduce);
+        if (tile_max == -INFINITY) {
+            continue; // every column dead or past the slice: nothing to add
+        }
+
+        const float newM = fmaxf(M, tile_max);
+        const float ms   = M == -INFINITY ? 0.0f : __expf(M - newM);
+        S *= ms;
+#pragma unroll
+        for (int a = 0; a < NACC; ++a) {
+            acc[a] *= ms;
+        }
+        M = newM;
+
+        stile[threadIdx.x] = s == -INFINITY ? 0.0f : __expf(s - M);
+        __syncthreads();
+
+        const int tlen = (int) (ic1 - t0 < GK_CU_FA_BLOCK ? ic1 - t0 : GK_CU_FA_BLOCK);
+        for (int j = 0; j < tlen; ++j) {
+            const float pj = stile[j];
+            if (pj == 0.0f) {
+                continue; // same value in every thread, so the branch is uniform
+            }
+            S += pj;
+
+            // a live column, so its row was in range when it was scored
+            const int64_t jc = rows != NULL ? (int64_t) rows[t0 + j] : t0 + j;
+            if (F16) {
+                const __half * vrow = (const __half *) (vbase + jc * v.nb[1]);
+#pragma unroll
+                for (int a = 0; a < NACC; ++a) {
+                    const int64_t dim = threadIdx.x + a * GK_CU_FA_BLOCK;
+                    if (dim < DV) {
+                        acc[a] += pj * __half2float(vrow[dim]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int a = 0; a < NACC; ++a) {
+                    const int64_t dim = threadIdx.x + a * GK_CU_FA_BLOCK;
+                    if (dim < DV) {
+                        acc[a] += pj * gk_cu_get(v, dim, jc, iv2, iv3);
+                    }
+                }
+            }
+        }
+    }
+
+    // the hand-off is the dense kernel's: partials for the merge, or the sink
+    // and the normalisation here
+    if (part_vkq != NULL) {
+        const int64_t slot = ir * n_split + blockIdx.y;
+#pragma unroll
+        for (int a = 0; a < NACC; ++a) {
+            const int64_t dim = threadIdx.x + a * GK_CU_FA_BLOCK;
+            if (dim < DV) {
+                part_vkq[slot * DV + dim] = acc[a];
+            }
+        }
+        if (threadIdx.x == 0) {
+            part_ms[slot * 2 + 0] = M;
+            part_ms[slot * 2 + 1] = S;
+        }
+        return;
+    }
+
+    if (sinks != NULL) {
+        const float sk = sinks[iq2];
+        if (sk > M) {
+            const float ms = M == -INFINITY ? 0.0f : __expf(M - sk);
+            M = sk;
+            S = S * ms + 1.0f;
+#pragma unroll
+            for (int a = 0; a < NACC; ++a) {
+                acc[a] *= ms;
+            }
+        } else {
+            S += __expf(sk - M);
+        }
+    }
+
+    const float inv = S == 0.0f ? 0.0f : 1.0f / S;
+
+#pragma unroll
+    for (int a = 0; a < NACC; ++a) {
+        const int64_t dim = threadIdx.x + a * GK_CU_FA_BLOCK;
+        if (dim < DV) {
+            gk_cu_set(d, dim, iq2, iq1, iq3, acc[a] * inv);
+        }
+    }
+}
+
 // Merges the slices of one query row.
 //
 // Each slice arrived with its accumulator relative to its own maximum, so the
@@ -9392,6 +9694,83 @@ void gk_cuda_flash_attn(gkStream_t stream, struct gk_cuda_scratch * scratch,
     // not split the cache, so a handful of rows against a long cache - which
     // is generation - would leave the card idle. That shape is what the split
     // path below is for.
+    // The sparse forms - key rows through a list, a bias through buckets - have
+    // one kernel of their own, with the same slicing and the same merge as the
+    // dense generation path below.
+    if (dst->src[5] != NULL || dst->src[6] != NULL) {
+        const struct gk_tensor * kv_rows   = dst->src[5];
+        const struct gk_tensor * bias      = dst->src[6];
+        const struct gk_tensor * bias_idxs = dst->src[7];
+
+        gk_cu_fa_sparse sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.n_cols = kv_rows != NULL ? kv_rows->ne[0] : n_kv;
+        if (kv_rows != NULL) {
+            sp.kv_rows     = (const char *) kv_rows->data;
+            sp.kv_rows_nb1 = (int64_t) kv_rows->nb[1];
+        }
+        if (bias != NULL) {
+            sp.bias          = (const char *) bias->data;
+            sp.bias_nb1      = (int64_t) bias->nb[1];
+            sp.bias_nb2      = (int64_t) bias->nb[2];
+            sp.n_bins        = bias->ne[0];
+            sp.bias_idxs     = (const char *) bias_idxs->data;
+            sp.bias_idxs_nb1 = (int64_t) bias_idxs->nb[1];
+        }
+
+        int sp_split = gk_cu_fa_n_split(scratch != NULL ? scratch->n_sm : 0, rows, sp.n_cols);
+
+        float * sp_vkq = NULL;
+        float * sp_ms  = NULL;
+        if (sp_split > 1) {
+            const size_t n_vkq = (size_t) rows * sp_split * DV;
+            const size_t n_ms  = (size_t) rows * sp_split * 2;
+
+            float * buf = (float *) gk_cu_scratch_get(scratch, (n_vkq + n_ms) * sizeof(float), stream);
+            if (buf != NULL) {
+                sp_vkq = buf;
+                sp_ms  = buf + n_vkq;
+            } else {
+                sp_split = 1; // no room for the partials: walk the list whole
+            }
+        }
+
+        dim3 sgrid;
+        sgrid.x = (unsigned) rows;
+        sgrid.y = (unsigned) sp_split;
+        sgrid.z = 1;
+
+        const bool sp_f16 = (int) k->type == GK_TYPE_F16 && (int) v->type == GK_TYPE_F16 &&
+                            k->nb[0] == sizeof(__half) && v->nb[0] == sizeof(__half);
+
+        gk_cu_fa_dump(sp_split > 1 ? (sp_f16 ? "split-rows/f16" : "split-rows")
+                                   : (sp_f16 ? "flat-rows/f16"  : "flat-rows"), dst);
+
+#define GK_CU_FA_SPARSE_LAUNCH(F16)                                                 \
+        gk_cu_k_flash_attn_sparse<F16><<<sgrid, GK_CU_FA_BLOCK, 0, stream>>>(       \
+            gk_cu_view(q), gk_cu_view(k), gk_cu_view(v),                            \
+            mask ? gk_cu_view(mask) : gk_cu_view(q), mask != NULL,                  \
+            sinks ? (const float *) sinks->data : NULL,                             \
+            gk_cu_view_mut(dst), scale, max_bias, logit_softcap, n_head_log2,       \
+            q->ne[2] / k->ne[2], q->ne[3] / k->ne[3],                               \
+            q->ne[2] / v->ne[2], q->ne[3] / v->ne[3],                               \
+            sp, sp_vkq, sp_ms, sp_split)
+
+        if (sp_f16) { GK_CU_FA_SPARSE_LAUNCH(true);  }
+        else        { GK_CU_FA_SPARSE_LAUNCH(false); }
+#undef GK_CU_FA_SPARSE_LAUNCH
+
+        if (sp_split > 1) {
+            const int block = DV < GK_CU_FA_BLOCK ? (int) DV : GK_CU_FA_BLOCK;
+
+            gk_cu_k_flash_attn_combine<<<(int) rows, block, 0, stream>>>(
+                sp_vkq, sp_ms,
+                sinks ? (const float *) sinks->data : NULL,
+                gk_cu_view_mut(dst), DV, sp_split, q->ne[1], q->ne[2]);
+        }
+        return;
+    }
+
     const int fam_d = gk_cuda_fam_bucket(DK, DV);
 
     // The same escape hatch GK_FA_VEC gives the split path, for the two paths

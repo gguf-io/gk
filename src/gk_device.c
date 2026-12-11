@@ -107,7 +107,7 @@ static gk_backend_buffer_t gk_cpu_device_from_host_ptr(gk_device_t dev, void * p
 
 static bool gk_cpu_device_supports_op(gk_device_t dev, const struct gk_tensor * op) {
     GK_UNUSED(dev);
-    return gk_cpu_has_kernel(op->op);
+    return gk_cpu_supports_node(op);
 }
 
 static bool gk_cpu_device_supports_buft(gk_device_t dev, gk_backend_buffer_type_t buft) {

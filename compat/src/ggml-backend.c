@@ -63,6 +63,70 @@ size_t ggml_backend_buft_get_alloc_size(ggml_backend_buffer_type_t buft, const s
     return gk_backend_buft_get_alloc_size(GKBT(buft), GK_CONST_T(tensor));
 }
 
+// What a list of tensors needs in one buffer of this type: each one that has
+// no storage yet and is not a view, at its own allocation size, padded to the
+// type's alignment. No buffer type here has a size cap, so the list never has
+// to be cut into several buffers.
+size_t ggml_backend_buft_get_alloc_size_n(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+    const size_t alignment = ggml_backend_buft_get_alignment(buft);
+
+    size_t total = 0;
+    for (int i = 0; i < n_tensors; ++i) {
+        const struct ggml_tensor * t = tensors[i];
+        if (t->data == NULL && t->view_src == NULL) {
+            total += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), alignment);
+        }
+    }
+    return total;
+}
+
+ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+    const size_t size = ggml_backend_buft_get_alloc_size_n(buft, tensors, n_tensors);
+    if (size == 0) {
+        // nothing of its own to place; views of storage that already exists
+        // still have to be pointed at it
+        for (int i = 0; i < n_tensors; ++i) {
+            struct ggml_tensor * t = tensors[i];
+            if (t->view_src != NULL && t->buffer == NULL && t->view_src->data != NULL) {
+                ggml_backend_view_init(t);
+            }
+        }
+        return NULL;
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, size);
+    if (buffer == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__,
+                       ggml_backend_buft_name(buft), size);
+        return NULL;
+    }
+
+    struct ggml_tallocr talloc = ggml_tallocr_new(buffer);
+
+    // owners first, so that a view listed before the tensor it views finds
+    // storage behind it
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < n_tensors; ++i) {
+            struct ggml_tensor * t = tensors[i];
+            enum ggml_status st = GGML_STATUS_SUCCESS;
+
+            if (pass == 0 && t->data == NULL && t->view_src == NULL) {
+                st = ggml_tallocr_alloc(&talloc, t);
+            } else if (pass == 1 && t->view_src != NULL && t->buffer == NULL) {
+                st = ggml_backend_view_init(t);
+            }
+
+            if (st != GGML_STATUS_SUCCESS) {
+                GGML_LOG_ERROR("%s: failed to initialize tensor %s\n", __func__, t->name);
+                ggml_backend_buffer_free(buffer);
+                return NULL;
+            }
+        }
+    }
+
+    return buffer;
+}
+
 bool ggml_backend_buft_is_host(ggml_backend_buffer_type_t buft) {
     return gk_backend_buft_is_host(GKBT(buft));
 }
@@ -178,6 +242,42 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
     }
     GGML_ASSERT(src->type == dst->type);
     gk_backend_tensor_copy(GK_CONST_T(src), GKT(dst));
+}
+
+// The batched forms. A backend that could do these in one submission would be
+// handed the whole list; none here can yet, so they are the single calls in
+// order, which is what such a backend would have to be equivalent to anyway.
+void ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts,
+                                size_t n_tensors) {
+    for (size_t i = 0; i < n_tensors; ++i) {
+        ggml_backend_tensor_copy(srcs[i], dsts[i]);
+    }
+}
+
+void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void * data,
+                               const size_t * offsets, const size_t * sizes,
+                               const size_t * data_offsets, size_t n_tensors) {
+    for (size_t i = 0; i < n_tensors; ++i) {
+        GGML_ASSERT(tensors[i] != NULL);
+        GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(tensors[i]) && "tensor write out of bounds");
+        if (sizes[i] == 0) {
+            continue;
+        }
+        ggml_backend_tensor_set(tensors[i], (const char *) data + data_offsets[i], offsets[i], sizes[i]);
+    }
+}
+
+void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void * data,
+                               const size_t * offsets, const size_t * sizes,
+                               const size_t * data_offsets, size_t n_tensors) {
+    for (size_t i = 0; i < n_tensors; ++i) {
+        GGML_ASSERT(tensors[i] != NULL);
+        GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(tensors[i]) && "tensor read out of bounds");
+        if (sizes[i] == 0) {
+            continue;
+        }
+        ggml_backend_tensor_get(tensors[i], (char *) data + data_offsets[i], offsets[i], sizes[i]);
+    }
 }
 
 // A device backend queues these behind its own work; the CPU has nothing to
@@ -325,8 +425,12 @@ void ggml_compat_graph_add_leaf(struct ggml_cgraph * cgraph, struct ggml_tensor 
     gk_graph_add_leaf(GKG(cgraph), GKT(t));
 }
 
+// Asked about the result of a scaled matmul, both of these answer for the
+// matmul: that is the node the caller means - it is deciding where a weight
+// should live - and the multiply that follows it is placed by the scheduler
+// like any other elementwise node, wherever it runs.
 bool ggml_backend_supports_op(ggml_backend_t backend, const struct ggml_tensor * op) {
-    return gk_backend_supports_op((gk_backend_t) backend, GK_CONST_T(op));
+    return gk_backend_supports_op((gk_backend_t) backend, GK_CONST_T(ggml_compat_matmul_of(op)));
 }
 
 bool ggml_backend_supports_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
@@ -418,6 +522,12 @@ void ggml_backend_dev_get_props(ggml_backend_dev_t device, struct ggml_backend_d
     props->caps.buffer_from_host_ptr = gk_device_buffer_from_host_ptr(GKD(device), NULL, 0) != NULL
                                        || is_cpu;
     props->caps.events               = false;
+
+    // Every buffer type here takes its weights through the same host-side
+    // read, so a mapped file is as good a source as any for all of them.
+    props->caps.mmap_support          = true;
+    // Writes are not ordered against a device's queue; see tensor_set_async.
+    props->caps.fast_async_host_input = false;
 }
 
 ggml_backend_t ggml_backend_dev_init(ggml_backend_dev_t device, const char * params) {
@@ -440,7 +550,7 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
 }
 
 bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
-    return gk_device_supports_op(GKD(device), GK_CONST_T(op));
+    return gk_device_supports_op(GKD(device), GK_CONST_T(ggml_compat_matmul_of(op)));
 }
 
 bool ggml_backend_dev_supports_buft(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft) {
@@ -920,6 +1030,10 @@ struct ggml_backend_sched {
     int            n_backends;
 
     struct gk_sched * sched;
+
+    // the realloc callback is handed this wrapper, not the gk scheduler in it
+    ggml_backend_sched_realloc_callback callback_realloc;
+    void *                              callback_realloc_user_data;
 };
 
 ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts,
@@ -1052,6 +1166,31 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched,
     // tensor struct they name, and those are layout-identical - the assertions
     // in ggml-compat-impl.h are what make that a checked claim.
     gk_sched_set_eval_callback(sched->sched, (gk_sched_eval_callback) callback, user_data);
+}
+
+void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched,
+                                          ggml_backend_sched_copy_callback callback, void * user_data) {
+    // same shape again: the backend handle is gk's own, and the tensor and
+    // graph structs are the layout-identical pairs
+    gk_sched_set_copy_callback(sched->sched, (gk_sched_copy_callback) callback, user_data);
+}
+
+static void ggml_compat_sched_realloc(struct gk_sched * gs, struct gk_cgraph * graph,
+                                      bool backend_ids_changed, bool graph_size_changed,
+                                      void * user_data) {
+    GGML_UNUSED(gs);
+    struct ggml_backend_sched * sched = (struct ggml_backend_sched *) user_data;
+    if (sched->callback_realloc != NULL) {
+        sched->callback_realloc(sched, GGG(graph), backend_ids_changed, graph_size_changed,
+                                sched->callback_realloc_user_data);
+    }
+}
+
+void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched,
+                                             ggml_backend_sched_realloc_callback callback, void * user_data) {
+    sched->callback_realloc           = callback;
+    sched->callback_realloc_user_data = user_data;
+    gk_sched_set_realloc_callback(sched->sched, callback != NULL ? ggml_compat_sched_realloc : NULL, sched);
 }
 
 // ---------------------------------------------------------------------------

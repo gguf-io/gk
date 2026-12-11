@@ -56,7 +56,7 @@ void main() {
     const float total = gk_block_sum(sumsq, tid);
 
     const float scale = P.i0[0] == 0 ? inversesqrt(total / float(n) + eps)
-                                     : inversesqrt(max(total, eps));
+                                     : 1.0 / max(sqrt(total), eps); // eps bounds the norm, not its square
 
     for (uint i = tid; i < n; i += 256u) {
         o_set(P.dst, i, i1, i2, i3, a_getq(P.src0, i, i1, i2, i3) * scale);

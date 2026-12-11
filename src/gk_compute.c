@@ -490,6 +490,20 @@ static void gk_compute_glu(struct gk_compute_state * st, struct gk_tensor * dst)
                     continue;
                 }
 
+                if (op == GK_GLU_OP_SWIGLU_CLAMP) {
+                    const float limit = gk_get_op_params_f32(dst, 3);
+
+                    // the activated side is capped from above only: far
+                    // below zero a silu is already as flat as a cap makes it
+                    for (int64_t i = 0; i < n; ++i) {
+                        const float x = fminf(act[i], limit);
+                        const float y = fminf(fmaxf(mul[i], -limit), limit);
+                        out[i] = x / (1.0f + expf(-x)) * y;
+                    }
+                    gk_row_write(dst, i1, i2, i3, out);
+                    continue;
+                }
+
                 for (int64_t i = 0; i < n; ++i) {
                     const float x = act[i];
                     const float m = mul[i];
@@ -624,7 +638,11 @@ static void gk_compute_norm(struct gk_compute_state * st, struct gk_tensor * dst
                     gk_scale_f32(n, out, out, scale, 0.0f);
                 } else { // GK_OP_L2_NORM
                     const float sum = gk_sumsq_f32(n, pa);
-                    const float scale = 1.0f / sqrtf(fmaxf(sum, eps));
+                    // eps is a floor on the norm itself, not on its square:
+                    // x / max(|x|, eps). With a small eps the two cannot be
+                    // told apart; a model that clips with this op (eps as the
+                    // threshold) can tell.
+                    const float scale = 1.0f / fmaxf(sqrtf(sum), eps);
                     gk_scale_f32(n, pa, out, scale, 0.0f);
                 }
 
@@ -933,7 +951,14 @@ static void gk_compute_mul_mat_id(struct gk_compute_state * st, struct gk_tensor
                 (const int32_t *) gk_row_ptr(ids, it, 0, 0);
             const int32_t expert = id_row[is];
 
-            GK_ASSERT(expert >= 0 && expert < as->ne[2]);
+            // a negative id is a slot with no expert in it: its row is zeros
+            if (expert < 0) {
+                memset(out, 0, (size_t) n_out * sizeof(float));
+                gk_row_write(dst, is, it, 0, out);
+                continue;
+            }
+
+            GK_ASSERT(expert < as->ne[2]);
 
             for (int64_t i0 = 0; i0 < n_out; ++i0) {
                 const char * pa = gk_row_ptr(as, i0, expert, 0);
@@ -1316,12 +1341,21 @@ float gk_rope_corr_dim(int n_dims, int n_ctx_orig, float n_rot, float base) {
            (2.0f * logf(base));
 }
 
-void gk_rope_corr_dims(int n_dims, int n_ctx_orig, float base,
-                              float beta_fast, float beta_slow, float dims[2]) {
-    dims[0] = floorf(gk_rope_corr_dim(n_dims, n_ctx_orig, beta_fast, base));
-    dims[1] = ceilf (gk_rope_corr_dim(n_dims, n_ctx_orig, beta_slow, base));
+void gk_rope_corr_dims_ext(int n_dims, int n_ctx_orig, float base,
+                           float beta_fast, float beta_slow, bool truncate, float dims[2]) {
+    dims[0] = gk_rope_corr_dim(n_dims, n_ctx_orig, beta_fast, base);
+    dims[1] = gk_rope_corr_dim(n_dims, n_ctx_orig, beta_slow, base);
+    if (truncate) {
+        dims[0] = floorf(dims[0]);
+        dims[1] = ceilf (dims[1]);
+    }
     dims[0] = fmaxf(0.0f, dims[0]);
     dims[1] = fminf((float) (n_dims - 1), dims[1]);
+}
+
+void gk_rope_corr_dims(int n_dims, int n_ctx_orig, float base,
+                              float beta_fast, float beta_slow, float dims[2]) {
+    gk_rope_corr_dims_ext(n_dims, n_ctx_orig, base, beta_fast, beta_slow, true, dims);
 }
 
 // Ramps from 1 at the low-frequency end to 0 at the high-frequency end, over
@@ -1443,6 +1477,14 @@ static void gk_compute_rope(struct gk_compute_state * st, struct gk_tensor * dst
     const float beta_fast  = gk_get_op_params_f32(dst, 9);
     const float beta_slow  = gk_get_op_params_f32(dst, 10);
 
+    // both default to zero: the bounds rounded, the rotation at channel 0
+    const bool  truncate   = gk_get_op_params_i32(dst, 3) == 0;
+    const int   n_offs     = gk_get_op_params_i32(dst, 15);
+
+    // ROPE_BACK is the same rotation by the opposite angle - the inverse, which
+    // is what a model that un-rotates its output asks for
+    const float sin_sign   = dst->op == GK_OP_ROPE_BACK ? -1.0f : 1.0f;
+
     int sections[4];
     for (int i = 0; i < 4; ++i) {
         sections[i] = gk_get_op_params_i32(dst, 11 + i);
@@ -1456,6 +1498,8 @@ static void gk_compute_rope(struct gk_compute_state * st, struct gk_tensor * dst
     GK_ASSERT(pos->type == GK_TYPE_I32);
     GK_ASSERT(n_dims <= src0->ne[0]);
     GK_ASSERT(n_dims % 2 == 0);
+    GK_ASSERT(n_offs >= 0 && n_offs % 2 == 0);
+    GK_ASSERT(n_offs + n_dims <= src0->ne[0]);
 
     if (mrope_used) {
         GK_ASSERT(pos->ne[0] == src0->ne[2] * 4);
@@ -1465,12 +1509,13 @@ static void gk_compute_rope(struct gk_compute_state * st, struct gk_tensor * dst
     }
     if (is_vision) {
         GK_ASSERT(n_dims == src0->ne[0] / 2);
+        GK_ASSERT(n_offs == 0);
     }
 
     const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
 
     float corr_dims[2];
-    gk_rope_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+    gk_rope_corr_dims_ext(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, truncate, corr_dims);
 
     const int32_t * positions = (const int32_t *) pos->data;
     const int64_t n_pos = src0->ne[2];
@@ -1524,15 +1569,21 @@ static void gk_compute_rope(struct gk_compute_state * st, struct gk_tensor * dst
                                : (neox || mrope_used) ? n_dims / 2 : 1;
         const int     ic_scale = (neox || mrope_used) ? 2 : 1;
 
-        for (int64_t i = n_dims; i < dst->ne[0] && !is_vision; ++i) {
-            out[i] = pa[i]; // channels past n_dims pass through unrotated
+        // channels outside [n_offs, n_offs + n_dims) pass through unrotated
+        for (int64_t i = 0; i < n_offs; ++i) {
+            out[i] = pa[i];
+        }
+        for (int64_t i = n_offs + n_dims; i < dst->ne[0] && !is_vision; ++i) {
+            out[i] = pa[i];
         }
 
+        // the angles are those of a rotation that started at channel 0; only
+        // where it lands moves
         for (int64_t i0 = 0; i0 < n_rot; i0 += 2) {
-            const int64_t ic = i0 / ic_scale;
+            const int64_t ic = n_offs + i0 / ic_scale;
 
             const float cos_t = cache[i0 + 0];
-            const float sin_t = cache[i0 + 1];
+            const float sin_t = cache[i0 + 1] * sin_sign;
 
             const float x0 = pa[ic];
             const float x1 = pa[ic + n_offset];
@@ -1565,6 +1616,20 @@ static void gk_compute_flash_attn_ext(struct gk_compute_state * st, struct gk_te
     const struct gk_tensor * v     = dst->src[2];
     const struct gk_tensor * mask  = dst->src[3];
     const struct gk_tensor * sinks = dst->src[4];
+
+    // the sparse forms: which K/V row each mask column stands for, and a
+    // relative-position bias looked up through a bucket index per (key, query)
+    const struct gk_tensor * kv_rows   = dst->src[5];
+    const struct gk_tensor * bias      = dst->src[6];
+    const struct gk_tensor * bias_idxs = dst->src[7];
+
+    GK_ASSERT(kv_rows == NULL || (kv_rows->type == GK_TYPE_I32 && mask != NULL));
+    GK_ASSERT(bias == NULL || (bias_idxs != NULL && bias->type == GK_TYPE_F32 && mask != NULL));
+
+    // how many columns a query walks: the mask's width when the columns are
+    // indirect, the key count otherwise
+    const int64_t n_cols = kv_rows != NULL ? kv_rows->ne[0] : k->ne[1];
+    const int64_t n_bins = bias != NULL ? bias->ne[0] : 0;
 
     const int64_t DK = k->ne[0];
     const int64_t DV = v->ne[0];
@@ -1650,15 +1715,40 @@ static void gk_compute_flash_attn_ext(struct gk_compute_state * st, struct gk_te
             vdtr->from_float(pq, Qq, DK);
         }
 
-        for (int64_t ic = 0; ic < k->ne[1]; ++ic) {
-            const float mv = mp ? slope * gk_fp16_to_fp32(mp[ic]) : 0.0f;
+        const int32_t * rows = kv_rows == NULL ? NULL :
+            (const int32_t *) ((const char *) kv_rows->data + iq3 * kv_rows->nb[1]);
+
+        // the bias of this query and head; the queries of all streams are
+        // flattened along dimension 2
+        const float   * bias_row = NULL;
+        const int32_t * bins     = NULL;
+        if (bias != NULL) {
+            const int64_t iqf = iq3 * q->ne[1] + iq1;
+            bias_row = (const float *) ((const char *) bias->data
+                    + iqf * bias->nb[2] + iq2 * bias->nb[1]);
+            bins = (const int32_t *) ((const char *) bias_idxs->data + iqf * bias_idxs->nb[1]);
+        }
+
+        for (int64_t ic = 0; ic < n_cols; ++ic) {
+            float mv = mp ? gk_fp16_to_fp32(mp[ic]) : 0.0f;
+            if (bias_row != NULL) {
+                GK_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
+                mv += bias_row[bins[ic]];
+            }
+            mv *= slope;
             if (mv == -INFINITY) {
+                continue;
+            }
+
+            // a column with no row behind it is as good as masked
+            const int64_t ik1 = rows != NULL ? rows[ic] : ic;
+            if (ik1 < 0) {
                 continue;
             }
 
             float s = 0.0f;
             const char * k_row = (const char *) k->data
-                + ic * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
+                + ik1 * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
             ktr->vec_dot((int) DK, &s, 0, k_row, 0, Qq, 0, 1);
 
             s *= scale;
@@ -1681,7 +1771,7 @@ static void gk_compute_flash_attn_ext(struct gk_compute_state * st, struct gk_te
             }
 
             const char * v_row = (const char *) v->data
-                + ic * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
+                + ik1 * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
 
             const float * pv;
             if (v->type == GK_TYPE_F32) {
@@ -1924,23 +2014,9 @@ static void gk_compute_top_k(struct gk_compute_state * st, struct gk_tensor * ds
 
         const float * pa = (const float *) gk_row_ptr(src0, i1, i2, i3);
 
-        for (int64_t i = 0; i < n; ++i) {
-            idx[i] = (int32_t) i;
-        }
-
-        // partial selection sort of the first k slots: descending by value,
-        // index order breaking ties - the same order a stable full sort gives
-        for (int64_t i = 0; i < k; ++i) {
-            int64_t best = i;
-            for (int64_t j = i + 1; j < n; ++j) {
-                if (pa[idx[j]] > pa[idx[best]]) {
-                    best = j;
-                }
-            }
-            const int32_t t = idx[i];
-            idx[i] = idx[best];
-            idx[best] = t;
-        }
+        // descending by value; among equal values, whichever the standard
+        // partial sort picks - see gk_select.cpp for why it is that one
+        gk_top_k_select(pa, n, k, idx);
 
         int32_t * out = (int32_t *) gk_row_ptr_mut(dst, i1, i2, i3);
         memcpy(out, idx, (size_t) k * sizeof(int32_t));
@@ -2032,13 +2108,69 @@ static void gk_compute_add_id(struct gk_compute_state * st, struct gk_tensor * d
 
         const int32_t row = *(const int32_t *)
             ((const char *) ids->data + i1 * ids->nb[0] + i2 * ids->nb[1]);
-        GK_ASSERT(row >= 0 && row < src1->ne[1]);
+        GK_ASSERT(row < src1->ne[1]);
 
         const float * pa = gk_row_read(src0, i1, i2, i3, a);
+
+        // a negative id selects nothing, and nothing is added
+        if (row < 0) {
+            memcpy(out, pa, (size_t) dst->ne[0] * sizeof(float));
+            gk_row_write(dst, i1, i2, i3, out);
+            continue;
+        }
+
         const float * pb = gk_row_read(src1, row, 0, 0, b);
 
         for (int64_t i = 0; i < dst->ne[0]; ++i) {
             out[i] = pa[i] + pb[i];
+        }
+        gk_row_write(dst, i1, i2, i3, out);
+    }
+}
+
+// The multiplicative twin: each row scaled by the factors its id selects,
+// one per channel or one for the whole row.
+static void gk_compute_mul_id(struct gk_compute_state * st, struct gk_tensor * dst) {
+    const struct gk_tensor * src0 = dst->src[0];
+    const struct gk_tensor * src1 = dst->src[1];
+    const struct gk_tensor * ids  = dst->src[2];
+
+    GK_ASSERT(ids->type == GK_TYPE_I32);
+    GK_ASSERT(src1->type == GK_TYPE_F32);
+
+    const bool per_channel = src1->ne[0] != 1;
+    GK_ASSERT(!per_channel || src1->ne[0] == dst->ne[0]);
+
+    float * a   = gk_scratch(st, 0);
+    float * b   = gk_scratch(st, 1);
+    float * out = gk_scratch(st, 2);
+
+    int64_t ir0, ir1;
+    gk_rows_for_thread(dst, st->ith, st->nth, &ir0, &ir1);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i1 = ir % dst->ne[1];
+        const int64_t i2 = (ir / dst->ne[1]) % dst->ne[2];
+        const int64_t i3 = ir / (dst->ne[1] * dst->ne[2]);
+
+        const int32_t row = *(const int32_t *)
+            ((const char *) ids->data + i1 * ids->nb[0] + i2 * ids->nb[1]);
+        GK_ASSERT(row < src1->ne[1]);
+
+        const float * pa = gk_row_read(src0, i1, i2, i3, a);
+
+        if (row < 0) {
+            memcpy(out, pa, (size_t) dst->ne[0] * sizeof(float));
+        } else if (per_channel) {
+            const float * pb = gk_row_read(src1, row, 0, 0, b);
+            for (int64_t i = 0; i < dst->ne[0]; ++i) {
+                out[i] = pa[i] * pb[i];
+            }
+        } else {
+            const float f = *(const float *) gk_row_ptr(src1, row, 0, 0);
+            for (int64_t i = 0; i < dst->ne[0]; ++i) {
+                out[i] = pa[i] * f;
+            }
         }
         gk_row_write(dst, i1, i2, i3, out);
     }
@@ -2120,6 +2252,12 @@ static void gk_compute_set_rows(struct gk_compute_state * st, struct gk_tensor *
                     ? *(const int64_t *) pi
                     : (int64_t) *(const int32_t *) pi;
 
+                if (row < 0 || row >= dst->ne[1]) {
+                    fprintf(stderr, "gk set_rows: row %lld out of [0, %lld) (dst '%s' [%lld %lld %lld %lld], src '%s' rows %lld, idx '%s' type %d, i=%lld)\n",
+                            (long long) row, (long long) dst->ne[1], dst->name,
+                            (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2], (long long) dst->ne[3],
+                            b->name, (long long) nr, c->name, (int) c->type, (long long) i);
+                }
                 GK_ASSERT(row >= 0 && row < dst->ne[1]);
 
                 const float * pb = gk_row_read(b, i, i2, i3, buf);
@@ -3298,7 +3436,10 @@ static void gk_compute_ssm_scan(struct gk_compute_state * st, struct gk_tensor *
 
     const int64_t s_off = gk_nelements(x) * sizeof(float);
 
-    GK_ASSERT(gk_nelements(x) + nc * nr * nh * ns == gk_nelements(dst));
+    // K state snapshots follow the outputs, the final one first
+    const int64_t K = GK_MAX(1, (int64_t) gk_get_op_params_i32(dst, 0));
+
+    GK_ASSERT(gk_nelements(x) + K * nc * nr * nh * ns == gk_nelements(dst));
     GK_ASSERT(nh % ng == 0);
 
     // heads split across threads; a head's state rows are its own
@@ -3364,6 +3505,17 @@ static void gk_compute_ssm_scan(struct gk_compute_state * st, struct gk_tensor *
                         }
                         y[ii] = sum;
                     }
+                }
+            }
+
+            // The state `slot` tokens before the last one, copied out as it
+            // goes by. Slot 0 is the working buffer itself; with fewer tokens
+            // than snapshots the older slots are left as the caller had them.
+            const int64_t slot = nt - 1 - i2;
+            if (K > 1 && slot > 0 && slot < K) {
+                char * snap = (char *) dst->data + s_off + (slot * ns + i3) * s_in->nb[3];
+                for (int64_t h = h0; h < h1; ++h) {
+                    memcpy(snap + h * s_in->nb[2], (const char *) s + h * s_in->nb[2], s_in->nb[2]);
                 }
             }
 
@@ -3548,6 +3700,45 @@ static void gk_compute_gla(struct gk_compute_state * st, struct gk_tensor * dst)
     }
 }
 
+// One token's worth of the gated delta rule on a state: decay, measure how far
+// the state's prediction of v misses, and fold the miss back in. `delta` is S
+// floats of scratch. The state is stored transposed - row j holds column j.
+static void gk_gdn_update(float * s_work, int64_t S, bool kda, const float * g_d,
+                          const float * k_d, const float * v_d, float beta_v, float * delta) {
+    // decay: per channel for KDA, one scalar otherwise
+    if (kda) {
+        for (int64_t i = 0; i < S; ++i) {
+            delta[i] = expf(g_d[i]);
+        }
+        for (int64_t j = 0; j < S; ++j) {
+            for (int64_t i = 0; i < S; ++i) {
+                s_work[j * S + i] *= delta[i];
+            }
+        }
+    } else {
+        const float dg = expf(g_d[0]);
+        for (int64_t i = 0; i < S * S; ++i) {
+            s_work[i] *= dg;
+        }
+    }
+
+    for (int64_t j = 0; j < S; ++j) {
+        float sum = 0.0f;
+        for (int64_t i = 0; i < S; ++i) {
+            sum += s_work[j * S + i] * k_d[i];
+        }
+        delta[j] = (v_d[j] - sum) * beta_v;
+    }
+
+    // rank-one update
+    for (int64_t j = 0; j < S; ++j) {
+        const float dj = delta[j];
+        for (int64_t i = 0; i < S; ++i) {
+            s_work[j * S + i] += k_d[i] * dj;
+        }
+    }
+}
+
 static void gk_compute_gated_delta_net(struct gk_compute_state * st, struct gk_tensor * dst) {
     const struct gk_tensor * q    = dst->src[0];
     const struct gk_tensor * k    = dst->src[1];
@@ -3565,6 +3756,27 @@ static void gk_compute_gated_delta_net(struct gk_compute_state * st, struct gk_t
 
     const int64_t K = gk_get_op_params_i32(dst, 0);
     GK_ASSERT(K >= 1);
+
+    // the replay: tokens whose state updates were deferred, run first
+    const struct gk_tensor * pend_k  = dst->src[6];
+    const struct gk_tensor * pend_v  = dst->src[7];
+    const struct gk_tensor * pend_gb = dst->src[8];
+    const struct gk_tensor * n_rep   = dst->src[9];
+
+    const int64_t n_pend = pend_k != NULL ? gk_get_op_params_i32(dst, 1) : 0;
+    const bool    keep   = pend_k != NULL && gk_get_op_params_i32(dst, 2) != 0;
+
+    GK_ASSERT(pend_k == NULL || (K == 1 && pend_v != NULL && pend_gb != NULL && n_rep != NULL));
+
+    // With `keep` the state that goes out is the one after the replay, so the
+    // new tokens need somewhere else to run. A state is S*S and the scratch
+    // slices are a row wide, hence the allocation - once per thread per node,
+    // on a path that runs once per decode.
+    float * s_side = NULL;
+    if (keep) {
+        s_side = (float *) malloc((size_t) S * S * sizeof(float));
+        GK_ASSERT(s_side != NULL);
+    }
 
     const int64_t attn_elems = S * H * n_tokens * n_seqs;
     const int64_t snap_elems = S * S * H * n_seqs;
@@ -3596,11 +3808,35 @@ static void gk_compute_gated_delta_net(struct gk_compute_state * st, struct gk_t
 
         // slot 0 of the output doubles as the working state; older snapshots
         // are copied out as the token loop passes them
-        float * s_work = state_base + (iv3 * H + iv1) * S * S;
+        float * s_slot = state_base + (iv3 * H + iv1) * S * S;
+        float * s_work = keep ? s_side : s_slot;
 
         const float * s0 = (const float *) s_in->data
             + iv3 * (s_in->nb[3] / sizeof(float)) + iv1 * S * S;
         memcpy(s_work, s0, (size_t) S * S * sizeof(float));
+
+        if (pend_k != NULL) {
+            const int64_t n_r = ((const int32_t *) n_rep->data)[iv3];
+            GK_ASSERT(n_r >= 0 && n_r <= n_pend);
+
+            const char * pk  = (const char *) pend_k->data  + iv3 * pend_k->nb[3]  + ik1 * pend_k->nb[1];
+            const char * pv  = (const char *) pend_v->data  + iv3 * pend_v->nb[3]  + iv1 * pend_v->nb[1];
+            const char * pgb = (const char *) pend_gb->data + iv3 * pend_gb->nb[3] + iv1 * pend_gb->nb[1];
+
+            // gates in the first n_pend rows of pend_gb, betas in the rest
+            for (int64_t t = 0; t < n_r; ++t) {
+                gk_gdn_update(s_work, S, kda,
+                              (const float *) (pgb + t * pend_gb->nb[2]),
+                              (const float *) (pk  + t * pend_k->nb[2]),
+                              (const float *) (pv  + t * pend_v->nb[2]),
+                              *(const float *) (pgb + (n_pend + t) * pend_gb->nb[2]),
+                              delta);
+            }
+
+            if (keep) {
+                memcpy(s_slot, s_work, (size_t) S * S * sizeof(float));
+            }
+        }
 
         float * attn = attn_base + (iv3 * n_tokens * H + iv1) * S;
 
@@ -3617,41 +3853,9 @@ static void gk_compute_gated_delta_net(struct gk_compute_state * st, struct gk_t
             const float * g_d = (const float *) ((const char *) g->data
                     + iv3 * g->nb[3] + t * g->nb[2] + iv1 * g->nb[1]);
 
-            // decay the state: per channel for KDA, one scalar otherwise.
-            // the state is stored transposed - row j holds column j of S.
-            if (kda) {
-                for (int64_t i = 0; i < S; ++i) {
-                    delta[i] = expf(g_d[i]);
-                }
-                for (int64_t j = 0; j < S; ++j) {
-                    for (int64_t i = 0; i < S; ++i) {
-                        s_work[j * S + i] *= delta[i];
-                    }
-                }
-            } else {
-                const float dg = expf(g_d[0]);
-                for (int64_t i = 0; i < S * S; ++i) {
-                    s_work[i] *= dg;
-                }
-            }
+            gk_gdn_update(s_work, S, kda, g_d, k_d, v_d, beta_v, delta);
 
-            // the delta rule: how far the state's prediction of v misses
-            for (int64_t j = 0; j < S; ++j) {
-                float sum = 0.0f;
-                for (int64_t i = 0; i < S; ++i) {
-                    sum += s_work[j * S + i] * k_d[i];
-                }
-                delta[j] = (v_d[j] - sum) * beta_v;
-            }
-
-            // rank-one update, then read the state out against q
-            for (int64_t j = 0; j < S; ++j) {
-                const float dj = delta[j];
-                for (int64_t i = 0; i < S; ++i) {
-                    s_work[j * S + i] += k_d[i] * dj;
-                }
-            }
-
+            // read the state out against q
             for (int64_t j = 0; j < S; ++j) {
                 float sum = 0.0f;
                 for (int64_t i = 0; i < S; ++i) {
@@ -3671,6 +3875,8 @@ static void gk_compute_gated_delta_net(struct gk_compute_state * st, struct gk_t
             }
         }
     }
+
+    free(s_side);
 }
 
 static void gk_compute_solve_tri(struct gk_compute_state * st, struct gk_tensor * dst) {
@@ -3870,6 +4076,11 @@ static void gk_compute_dsv4_hc_pre(struct gk_compute_state * st, struct gk_tenso
     const int64_t hc       = x->ne[1];
     const int64_t n_tokens = x->ne[2];
 
+    // src[1] is a weight per stream per token, or - gated - a logit per
+    // element that a sigmoid turns into one
+    const float scale = gk_get_op_params_f32(dst, 0);
+    const bool  gated = gk_get_op_params_i32(dst, 1) != 0;
+
     const int64_t nr = n_embd * n_tokens;
     const int64_t per = (nr + st->nth - 1) / st->nth;
     const int64_t r0  = GK_MIN(per * st->ith, nr);
@@ -3883,12 +4094,21 @@ static void gk_compute_dsv4_hc_pre(struct gk_compute_state * st, struct gk_tenso
         for (int64_t ih = 0; ih < hc; ++ih) {
             const float xv = *(const float *) ((const char *) x->data
                     + i0 * x->nb[0] + ih * x->nb[1] + it * x->nb[2]);
-            const float wv = *(const float *) ((const char *) w->data
-                    + ih * w->nb[0] + it * w->nb[1]);
-            sum += xv * wv;
+            if (gated) {
+                const float gv = *(const float *) ((const char *) w->data
+                        + i0 * w->nb[0] + ih * w->nb[1] + it * w->nb[2]);
+                sum += xv / (1.0f + expf(-gv));
+            } else {
+                const float wv = *(const float *) ((const char *) w->data
+                        + ih * w->nb[0] + it * w->nb[1]);
+                sum += xv * wv;
+            }
         }
 
-        *(float *) ((char *) dst->data + i0 * dst->nb[0] + it * dst->nb[1]) = sum;
+        // the plain form carries no scale: a node built before there was one
+        // has a zero in that slot
+        *(float *) ((char *) dst->data + i0 * dst->nb[0] + it * dst->nb[1]) =
+            gated ? scale * sum : sum;
     }
 }
 
@@ -3917,6 +4137,16 @@ static void gk_compute_dsv4_hc_post(struct gk_compute_state * st, struct gk_tens
                 + id * post->nb[0] + it * post->nb[1]);
 
         float sum = xv * pv;
+
+        // no mixing matrix is the identity: each stream keeps its own residual
+        if (comb == NULL) {
+            sum += *(const float *) ((const char *) res->data
+                    + i0 * res->nb[0] + id * res->nb[1] + it * res->nb[2]);
+            *(float *) ((char *) dst->data
+                    + i0 * dst->nb[0] + id * dst->nb[1] + it * dst->nb[2]) = sum;
+            continue;
+        }
+
         for (int64_t is = 0; is < hc; ++is) {
             const float rv = *(const float *) ((const char *) res->data
                     + i0 * res->nb[0] + is * res->nb[1] + it * res->nb[2]);
@@ -3931,12 +4161,382 @@ static void gk_compute_dsv4_hc_post(struct gk_compute_state * st, struct gk_tens
 }
 
 // --------------------------------------------------------------------------
+// top-k sparse attention
+// --------------------------------------------------------------------------
+
+// A copy of the mask with everything but the chosen cells set to -inf. The
+// result is in the mask's own type and is written in place, without a float
+// round trip: the cells that survive are bit copies.
+static void gk_compute_top_k_mask(struct gk_compute_state * st, struct gk_tensor * dst) {
+    const struct gk_tensor * mask   = dst->src[0];
+    const struct gk_tensor * top_k  = dst->src[1];
+    const struct gk_tensor * score  = dst->src[2];
+    const struct gk_tensor * blocks = dst->src[3];
+    const struct gk_tensor * extra  = dst->src[4];
+
+    GK_ASSERT(dst->type == mask->type);
+    GK_ASSERT(dst->type == GK_TYPE_F16 || dst->type == GK_TYPE_F32);
+    GK_ASSERT(dst->nb[0] == gk_type_size(dst->type));
+
+    const int64_t n_kv    = mask->ne[0];
+    const int64_t ne1     = dst->ne[1];
+    const int64_t ne2     = dst->ne[2];
+    const int64_t n_rows  = dst->ne[1] * dst->ne[2] * dst->ne[3];
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t n_blk   = blocks != NULL ? blocks->ne[0] : 1;
+    const int64_t n_pick  = blocks != NULL ? blocks->ne[1] : score != NULL ? score->ne[0] : n_kv;
+    const int64_t n_extra = extra != NULL ? extra->ne[0] : 0;
+
+    const size_t ts = gk_type_size(dst->type);
+
+    const gk_fp16_t ninf16 = gk_fp32_to_fp16(-INFINITY);
+
+    for (int64_t ir = st->ith; ir < n_rows; ir += st->nth) {
+        const int64_t i1 = ir % ne1;
+        const int64_t i2 = (ir / ne1) % ne2;
+        const int64_t i3 = ir / (ne1 * ne2);
+
+        const char * mask_row = (const char *) mask->data
+            + (i1 % mask->ne[1]) * mask->nb[1]
+            + (i2 % mask->ne[2]) * mask->nb[2]
+            + (i3 % mask->ne[3]) * mask->nb[3];
+        char * dst_row = (char *) dst->data + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+
+        if (dst->type == GK_TYPE_F16) {
+            for (int64_t c = 0; c < n_kv; ++c) {
+                ((gk_fp16_t *) dst_row)[c] = ninf16;
+            }
+        } else {
+            for (int64_t c = 0; c < n_kv; ++c) {
+                ((float *) dst_row)[c] = -INFINITY;
+            }
+        }
+
+#define GK_TOP_K_KEEP(cell) \
+        do { \
+            const int32_t c_ = (cell); \
+            if (c_ >= 0 && c_ < n_kv) { \
+                memcpy(dst_row + c_ * ts, mask_row + c_ * ts, ts); \
+            } \
+        } while (0)
+
+        const char * top_k_row = (const char *) top_k->data
+            + i1 * top_k->nb[1] + i2 * top_k->nb[2] + i3 * top_k->nb[3];
+
+        for (int64_t j = 0; j < n_top; ++j) {
+            const int32_t p = *(const int32_t *) (top_k_row + j * top_k->nb[0]);
+            if (p < 0 || p >= n_pick) {
+                continue;
+            }
+            if (score != NULL) {
+                const float sc = *(const float *) ((const char *) score->data
+                    + p * score->nb[0] + i1 * score->nb[1] + i2 * score->nb[2] + i3 * score->nb[3]);
+                if (!(sc > -INFINITY)) {
+                    continue; // a pick that was never a candidate; NaN included
+                }
+            }
+            if (blocks == NULL) {
+                GK_TOP_K_KEEP(p);
+                continue;
+            }
+            for (int64_t b = 0; b < n_blk; ++b) {
+                GK_TOP_K_KEEP(*(const int32_t *) ((const char *) blocks->data
+                        + b * blocks->nb[0] + p * blocks->nb[1]));
+            }
+        }
+
+        if (extra != NULL) {
+            const char * extra_row = (const char *) extra->data
+                + i1 * extra->nb[1] + i2 * extra->nb[2] + i3 * extra->nb[3];
+            for (int64_t j = 0; j < n_extra; ++j) {
+                GK_TOP_K_KEEP(*(const int32_t *) (extra_row + j * extra->nb[0]));
+            }
+        }
+
+#undef GK_TOP_K_KEEP
+    }
+}
+
+// --------------------------------------------------------------------------
+// internal ops
+//
+// A custom node with no function is an op known by name: the caller's context
+// pointer is the name, and its parameters sit in the op params after the
+// custom block, from GK_INTERNAL_OP_PARAMS on. It is how an op reaches a graph
+// without a number in the op enum - and why a backend has to be asked, node by
+// node, whether it knows the name.
+// --------------------------------------------------------------------------
+
+#define GK_INTERNAL_OP_PARAMS 8
+
+// dst = a*x + y
+static void gk_compute_internal_saxpy(struct gk_compute_state * st, struct gk_tensor * dst) {
+    const struct gk_tensor * x = dst->src[0];
+    const struct gk_tensor * y = dst->src[1];
+
+    GK_ASSERT(x->type == GK_TYPE_F32 && y->type == GK_TYPE_F32 && dst->type == GK_TYPE_F32);
+    GK_ASSERT(gk_are_same_shape(x, dst) && gk_are_same_shape(y, dst));
+    GK_ASSERT(gk_is_contiguous(x) && gk_is_contiguous(y) && gk_is_contiguous(dst));
+
+    const float a = gk_get_op_params_f32(dst, GK_INTERNAL_OP_PARAMS);
+
+    const float * xd = (const float *) x->data;
+    const float * yd = (const float *) y->data;
+    float       * dd = (float *) dst->data;
+
+    const int64_t n  = gk_nelements(dst);
+    const int64_t i0 = n * st->ith / st->nth;
+    const int64_t i1 = n * (st->ith + 1) / st->nth;
+
+    for (int64_t i = i0; i < i1; ++i) {
+        dd[i] = a * xd[i] + yd[i];
+    }
+}
+
+// One element of a top_k_rows result: the cell itself in a list, or whether
+// the row may see it in a mask.
+static void gk_top_k_rows_store(struct gk_tensor * dst, int64_t i1, int64_t i2, int64_t i3,
+                                int64_t e, int32_t c, bool keep) {
+    char * row = (char *) dst->data + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+    switch (dst->type) {
+        case GK_TYPE_I32: ((int32_t *) row)[e] = c; break;
+        case GK_TYPE_F16: ((gk_fp16_t *) row)[e] = gk_fp32_to_fp16(keep ? 0.0f : -INFINITY); break;
+        case GK_TYPE_F32: ((float *) row)[e] = keep ? 0.0f : -INFINITY; break;
+        default: GK_ABORT("top_k_rows into %s", gk_type_name(dst->type));
+    }
+}
+
+static int gk_cmp_i32(const void * a, const void * b) {
+    const int32_t x = *(const int32_t *) a;
+    const int32_t y = *(const int32_t *) b;
+    return (x > y) - (x < y);
+}
+
+// One list per group of n_group rows: the picks live in any row of the group,
+// then the extra cells of each row. Rows past ne1 that complete the last group
+// have no picks and no extra cells.
+static void gk_compute_internal_top_k_rows_grouped(struct gk_compute_state * st,
+                                                   struct gk_tensor * dst) {
+    const struct gk_tensor * top_k  = dst->src[0];
+    const struct gk_tensor * score  = dst->src[1];
+    const struct gk_tensor * blocks = dst->src[2];
+    const struct gk_tensor * extra  = dst->src[3];
+
+    const int64_t n_kv    = gk_get_op_params_i32(dst, GK_INTERNAL_OP_PARAMS + 0);
+    const int64_t n_group = gk_get_op_params_i32(dst, GK_INTERNAL_OP_PARAMS + 1);
+    const int64_t n_res   = dst->ne[0];
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t ne1     = top_k->ne[1];
+    const int64_t ne2     = top_k->ne[2];
+    const int64_t ne3     = top_k->ne[3];
+    const int64_t n_grp1  = (ne1 + n_group - 1) / n_group;
+    const int64_t n_blk   = blocks != NULL ? blocks->ne[0] : 1;
+    const int64_t n_pick  = blocks != NULL ? blocks->ne[1] : score != NULL ? score->ne[0] : n_kv;
+    const int64_t n_extra = extra != NULL ? extra->ne[0] : 0;
+    const bool    is_list = dst->type == GK_TYPE_I32;
+
+    GK_ASSERT(n_group <= 32);
+
+    // bit j: the pick is live in row j of the group
+    uint32_t * rows_of = (uint32_t *) malloc((size_t) GK_MAX(n_pick, 1) * sizeof(uint32_t));
+    GK_ASSERT(rows_of != NULL);
+
+    // the list stores a cell once, the mask stores each row's view of it
+#define GK_TOP_K_EMIT(e_, cell, rows) \
+    do { \
+        int32_t c_ = (cell); \
+        const uint32_t r_ = (rows); \
+        c_ = c_ >= 0 && c_ < n_kv ? c_ : -1; \
+        if (is_list) { \
+            gk_top_k_rows_store(dst, g, i2, i3, (e_), c_, false); \
+        } else { \
+            for (int64_t j_ = 0; j_ < n_group; ++j_) { \
+                gk_top_k_rows_store(dst, g * n_group + j_, i2, i3, (e_), c_, \
+                                    c_ >= 0 && ((r_ >> j_) & 1)); \
+            } \
+        } \
+    } while (0)
+
+    const int64_t n_groups = n_grp1 * ne2 * ne3;
+    for (int64_t ig = st->ith; ig < n_groups; ig += st->nth) {
+        const int64_t g  = ig % n_grp1;
+        const int64_t i2 = (ig / n_grp1) % ne2;
+        const int64_t i3 = ig / (n_grp1 * ne2);
+
+        memset(rows_of, 0, (size_t) n_pick * sizeof(uint32_t));
+
+        for (int64_t j = 0; j < n_group && g * n_group + j < ne1; ++j) {
+            const int64_t i1 = g * n_group + j;
+            const char * top_k_row = (const char *) top_k->data
+                + i1 * top_k->nb[1] + i2 * top_k->nb[2] + i3 * top_k->nb[3];
+            for (int64_t k = 0; k < n_top; ++k) {
+                const int32_t p = *(const int32_t *) (top_k_row + k * top_k->nb[0]);
+                if (p < 0 || p >= n_pick) {
+                    continue;
+                }
+                if (score != NULL) {
+                    const float sc = *(const float *) ((const char *) score->data
+                        + p * score->nb[0] + i1 * score->nb[1] + i2 * score->nb[2] + i3 * score->nb[3]);
+                    if (!(sc > -INFINITY)) {
+                        continue;
+                    }
+                }
+                rows_of[p] |= 1u << j;
+            }
+        }
+
+        int64_t e = 0;
+        for (int64_t p = 0; p < n_pick; ++p) {
+            if (rows_of[p] == 0) {
+                continue;
+            }
+            for (int64_t i = 0; i < n_blk; ++i) {
+                const int32_t c = blocks != NULL
+                    ? *(const int32_t *) ((const char *) blocks->data + i * blocks->nb[0] + p * blocks->nb[1])
+                    : (int32_t) p;
+                GK_ASSERT(e < n_res);
+                GK_TOP_K_EMIT(e, c, rows_of[p]);
+                e++;
+            }
+        }
+        for (int64_t j = 0; j < n_group; ++j) {
+            const int64_t i1 = g * n_group + j;
+            for (int64_t i = 0; i < n_extra; ++i) {
+                const int32_t c = i1 < ne1
+                    ? *(const int32_t *) ((const char *) extra->data
+                        + i * extra->nb[0] + i1 * extra->nb[1] + i2 * extra->nb[2] + i3 * extra->nb[3])
+                    : -1;
+                GK_ASSERT(e < n_res);
+                GK_TOP_K_EMIT(e, c, 1u << j);
+                e++;
+            }
+        }
+        for (; e < n_res; ++e) {
+            GK_TOP_K_EMIT(e, -1, 0u);
+        }
+    }
+
+#undef GK_TOP_K_EMIT
+
+    free(rows_of);
+}
+
+// The cells a top-k sparse attention reads, as a list per row (i32, -1 for an
+// empty place) or as that list's mask (0 or -inf): the picks in pick order -
+// the order top_k hands them over in is not a promise - each expanded through
+// `blocks`, and then the row's extra cells.
+static void gk_compute_internal_top_k_rows(struct gk_compute_state * st, struct gk_tensor * dst) {
+    const struct gk_tensor * top_k  = dst->src[0];
+    const struct gk_tensor * score  = dst->src[1];
+    const struct gk_tensor * blocks = dst->src[2];
+    const struct gk_tensor * extra  = dst->src[3];
+
+    GK_ASSERT(dst->nb[0] == gk_type_size(dst->type));
+    GK_ASSERT(top_k->type == GK_TYPE_I32);
+
+    if (gk_get_op_params_i32(dst, GK_INTERNAL_OP_PARAMS + 1) > 1) {
+        gk_compute_internal_top_k_rows_grouped(st, dst);
+        return;
+    }
+
+    const int64_t n_kv    = gk_get_op_params_i32(dst, GK_INTERNAL_OP_PARAMS + 0);
+    const int64_t n_res   = dst->ne[0];
+    const int64_t ne1     = dst->ne[1];
+    const int64_t ne2     = dst->ne[2];
+    const int64_t n_rows  = dst->ne[1] * dst->ne[2] * dst->ne[3];
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t n_blk   = blocks != NULL ? blocks->ne[0] : 1;
+    const int64_t n_pick  = blocks != NULL ? blocks->ne[1] : score != NULL ? score->ne[0] : n_kv;
+    const int64_t n_extra = extra != NULL ? extra->ne[0] : 0;
+
+    int32_t * picks = (int32_t *) malloc((size_t) GK_MAX(n_top, 1) * sizeof(int32_t));
+    GK_ASSERT(picks != NULL);
+
+    for (int64_t ir = st->ith; ir < n_rows; ir += st->nth) {
+        const int64_t i1 = ir % ne1;
+        const int64_t i2 = (ir / ne1) % ne2;
+        const int64_t i3 = ir / (ne1 * ne2);
+
+        const char * top_k_row = (const char *) top_k->data
+            + i1 * top_k->nb[1] + i2 * top_k->nb[2] + i3 * top_k->nb[3];
+        for (int64_t k = 0; k < n_top; ++k) {
+            picks[k] = *(const int32_t *) (top_k_row + k * top_k->nb[0]);
+        }
+        qsort(picks, (size_t) n_top, sizeof(int32_t), gk_cmp_i32);
+
+        const char * extra_row = extra == NULL ? NULL : (const char *) extra->data
+            + i1 * extra->nb[1] + i2 * extra->nb[2] + i3 * extra->nb[3];
+
+        for (int64_t e = 0; e < n_res; ++e) {
+            int32_t c = -1;
+            if (e < n_top * n_blk) {
+                const int32_t p = picks[e / n_blk];
+                bool live = p >= 0 && p < n_pick;
+                if (live && score != NULL) {
+                    const float sc = *(const float *) ((const char *) score->data
+                        + p * score->nb[0] + i1 * score->nb[1] + i2 * score->nb[2] + i3 * score->nb[3]);
+                    live = sc > -INFINITY;
+                }
+                if (live) {
+                    c = blocks != NULL
+                        ? *(const int32_t *) ((const char *) blocks->data
+                            + (e % n_blk) * blocks->nb[0] + p * blocks->nb[1])
+                        : p;
+                }
+            } else if (e < n_top * n_blk + n_extra) {
+                c = *(const int32_t *) (extra_row + (e - n_top * n_blk) * extra->nb[0]);
+            }
+            if (c < 0 || c >= n_kv) {
+                c = -1;
+            }
+
+            gk_top_k_rows_store(dst, i1, i2, i3, e, c, c >= 0);
+        }
+    }
+
+    free(picks);
+}
+
+typedef void (*gk_internal_op_fun)(struct gk_compute_state * st, struct gk_tensor * dst);
+
+static const struct {
+    const char *       id;
+    gk_internal_op_fun fun;
+} g_internal_ops[] = {
+    { "ggml_internal_saxpy",      gk_compute_internal_saxpy      },
+    { "ggml_internal_top_k_rows", gk_compute_internal_top_k_rows },
+};
+
+static gk_internal_op_fun gk_internal_op_find(const char * id) {
+    if (id == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < sizeof(g_internal_ops) / sizeof(g_internal_ops[0]); ++i) {
+        if (strcmp(g_internal_ops[i].id, id) == 0) {
+            return g_internal_ops[i].fun;
+        }
+    }
+    return NULL;
+}
+
+// --------------------------------------------------------------------------
 // custom ops - hand the node to the caller's function
 // --------------------------------------------------------------------------
 
 static void gk_compute_custom(struct gk_compute_state * st, struct gk_tensor * dst) {
     struct gk_custom_params p;
     memcpy(&p, dst->op_params, sizeof(p));
+
+    // no function: an internal op, named by the context pointer
+    if (dst->op == GK_OP_CUSTOM && p.fun == NULL) {
+        const gk_internal_op_fun fun = gk_internal_op_find((const char *) p.userdata);
+        if (fun == NULL) {
+            GK_ABORT("unknown internal op '%s'",
+                     p.userdata != NULL ? (const char *) p.userdata : "(null)");
+        }
+        fun(st, dst);
+        return;
+    }
 
     // the op may cap its own parallelism
     int nth = st->nth;
@@ -4035,7 +4635,8 @@ static void gk_compute_node(struct gk_compute_state * st, struct gk_tensor * nod
             gk_compute_diag_mask(st, node);
             break;
 
-        case GK_OP_ROPE:           gk_compute_rope          (st, node); break;
+        case GK_OP_ROPE:
+        case GK_OP_ROPE_BACK:      gk_compute_rope          (st, node); break;
         case GK_OP_FLASH_ATTN_EXT: gk_compute_flash_attn_ext(st, node); break;
 
         case GK_OP_SUM:      gk_compute_sum     (st, node); break;
@@ -4052,6 +4653,8 @@ static void gk_compute_node(struct gk_compute_state * st, struct gk_tensor * nod
         case GK_OP_CUMSUM:      gk_compute_cumsum     (st, node); break;
         case GK_OP_COUNT_EQUAL: gk_compute_count_equal(st, node); break;
         case GK_OP_ADD_ID:      gk_compute_add_id     (st, node); break;
+        case GK_OP_MUL_ID:      gk_compute_mul_id     (st, node); break;
+        case GK_OP_TOP_K_MASK:  gk_compute_top_k_mask (st, node); break;
 
         case GK_OP_ACC:
         case GK_OP_SET:
@@ -4148,6 +4751,7 @@ bool gk_cpu_has_kernel(enum gk_op op) {
         case GK_OP_DIAG_MASK_INF:
         case GK_OP_DIAG_MASK_ZERO:
         case GK_OP_ROPE:
+        case GK_OP_ROPE_BACK:
         case GK_OP_FLASH_ATTN_EXT:
         case GK_OP_SUM:
         case GK_OP_SUM_ROWS:
@@ -4194,11 +4798,111 @@ bool gk_cpu_has_kernel(enum gk_op op) {
         case GK_OP_DSV4_HC_PRE:
         case GK_OP_DSV4_HC_POST:
         case GK_OP_ROPE_PE:
+        case GK_OP_TOP_K_MASK:
+        case GK_OP_MUL_ID:
         case GK_OP_MAP_CUSTOM1:
         case GK_OP_MAP_CUSTOM2:
         case GK_OP_MAP_CUSTOM3:
         case GK_OP_CUSTOM:
             return true;
+        default:
+            return false;
+    }
+}
+
+// The same question about one node. It differs from the op's answer for the
+// ops whose identity is not in the op at all: a custom node with no function
+// is an internal op named by a string, and whether there is a kernel depends
+// on the name. Answering "no" for a name this pass does not know is what lets
+// a caller probe for an op before building a graph around it.
+bool gk_cpu_supports_node(const struct gk_tensor * node) {
+    if (!gk_cpu_has_kernel(node->op)) {
+        return false;
+    }
+
+    if (node->op == GK_OP_CUSTOM) {
+        struct gk_custom_params p;
+        memcpy(&p, node->op_params, sizeof(p));
+        if (p.fun == NULL) {
+            return gk_internal_op_find((const char *) p.userdata) != NULL;
+        }
+    }
+
+    if (node->op == GK_OP_GLU) {
+        const int32_t op = gk_get_op_params_i32(node, 0);
+        return op >= 0 && op < GK_GLU_OP_COUNT;
+    }
+
+    return true;
+}
+
+// The forms of an op that only the pass in this file implements.
+//
+// An op's number says less than it used to: a rope that rotates from an
+// offset, an attention that reads its keys through a row index, a delta rule
+// with a replay in front of it are all the same enum value as the plain op a
+// device kernel was written for, told apart by a parameter or by a source that
+// is usually NULL. A device kernel that does not look at that parameter does
+// not fail on such a node - it computes the plain op and returns it. Every
+// device backend's supports_op asks this first and declines what it names, so
+// the node comes here instead.
+//
+// A device backend that grows a kernel for one of these checks for it before
+// calling this, rather than deleting the line here: the other backends still
+// need it.
+bool gk_op_is_cpu_only_variant(const struct gk_tensor * op) {
+    // a type no device has a reader or a writer for (CUDA reads it, and asks
+    // gk_op_is_cpu_only_form instead)
+    if (op->type == GK_TYPE_F8_E4M3) {
+        return true;
+    }
+    for (int i = 0; i < GK_MAX_SRC; ++i) {
+        if (op->src[i] != NULL && op->src[i]->type == GK_TYPE_F8_E4M3) {
+            return true;
+        }
+    }
+
+    return gk_op_is_cpu_only_form(op);
+}
+
+// The same question without the operand types: only the forms of the ops.
+bool gk_op_is_cpu_only_form(const struct gk_tensor * op) {
+    switch (op->op) {
+        case GK_OP_TOP_K_MASK:
+        case GK_OP_MUL_ID:
+            return true;
+
+        case GK_OP_ROPE:
+        case GK_OP_ROPE_BACK:
+            // unrounded correction bounds, or a rotation that starts past channel 0
+            return gk_get_op_params_i32(op, 3) != 0 || gk_get_op_params_i32(op, 15) != 0;
+
+        case GK_OP_FLASH_ATTN_EXT:
+            // key rows through an index, or an indexed bias; the n_kv_max
+            // hint (slot 4) changes nothing and is not a reason
+            return op->src[5] != NULL || op->src[6] != NULL || op->src[7] != NULL;
+
+        case GK_OP_GATED_DELTA_NET:
+            return op->src[6] != NULL; // a replay
+
+        case GK_OP_SSM_SCAN:
+            return gk_get_op_params_i32(op, 0) > 1; // more than the final state
+
+        case GK_OP_GLU:
+            return gk_get_op_params_i32(op, 0) == GK_GLU_OP_SWIGLU_CLAMP;
+
+        case GK_OP_DSV4_HC_PRE:
+            return gk_get_op_params_i32(op, 1) != 0; // gated
+
+        case GK_OP_DSV4_HC_POST:
+            return op->src[3] == NULL; // no mixing matrix
+
+        case GK_OP_CUSTOM: {
+            struct gk_custom_params p;
+            memcpy(&p, op->op_params, sizeof(p));
+            return p.fun == NULL; // an internal op, known by name
+        }
+
         default:
             return false;
     }

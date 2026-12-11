@@ -89,6 +89,17 @@ void gk_free(struct gk_ctx * ctx) {
     free(ctx);
 }
 
+void gk_reset(struct gk_ctx * ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    // the arena is a bump allocator walked through its object list: forgetting
+    // the list is forgetting everything in it
+    ctx->n_objects     = 0;
+    ctx->objects_begin = NULL;
+    ctx->objects_end   = NULL;
+}
+
 size_t gk_used_mem(const struct gk_ctx * ctx) {
     return ctx->objects_end == NULL
         ? 0

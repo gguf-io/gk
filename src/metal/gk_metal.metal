@@ -990,7 +990,7 @@ kernel void gk_mtl_norm(device const uchar * a [[buffer(0)]],
     const float total = gk_mtl_group_sum(sumsq, scratch, tiisg, sgitg, nsg);
 
     const float scale = p.i[0] == 0 ? rsqrt(total / (float) n + eps)
-                                    : rsqrt(max(total, eps));
+                                    : 1.0f / max(sqrt(total), eps); // eps bounds the norm, not its square
 
     for (long i = tpitg; i < n; i += ntg) {
         gk_mtl_set(d, p.dst, i, i1, i2, i3, gk_mtl_get(a, p.src0, i, i1, i2, i3) * scale);

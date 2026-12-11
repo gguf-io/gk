@@ -115,7 +115,10 @@ enum gk_type {
     GK_TYPE_NVFP4   = 40,
     GK_TYPE_Q1_0    = 41,
     GK_TYPE_Q2_0    = 42,
-    GK_TYPE_COUNT   = 43,
+    // OCP FP8 E4M3: one byte per element, a narrow float rather than a block
+    // format. Like NVFP4 it is stored normalised and wants a scale beside it.
+    GK_TYPE_F8_E4M3 = 43,
+    GK_TYPE_COUNT   = 44,
 };
 
 // --------------------------------------------------------------------------
@@ -245,6 +248,11 @@ enum gk_op {
     GK_OP_GLU,
     GK_OP_ROPE_PE,
 
+    // Appended, never inserted: the numbers above are shared with the ggml
+    // compatibility enum and with every backend's dispatch.
+    GK_OP_TOP_K_MASK,
+    GK_OP_MUL_ID,
+
     GK_OP_COUNT,
 };
 
@@ -289,6 +297,8 @@ enum gk_glu_op {
     // MOSS-Image's soft-capped gated unit: 4*tanh(a/4)*sigmoid(a) * 25*tanh(b/25),
     // a the activated side, b the multiplier (gk_glu_split(a, b, SITU))
     GK_GLU_OP_SITU,
+    // swiglu with both operands clamped: silu(min(a, limit)) * clamp(b, -limit, limit)
+    GK_GLU_OP_SWIGLU_CLAMP,
     GK_GLU_OP_COUNT,
 };
 
@@ -344,9 +354,20 @@ enum gk_scale_flag {
 };
 
 // Requested arithmetic width for ops that offer a choice (matmul, attention).
+//
+// The values are ranks, widest first. Set as an accumulator precision they say
+// how narrow the running sum may be; set on a source they say how far an
+// implementation may quantize that operand down. Everything here is a
+// permission, never a demand: the CPU kernels accumulate in f32 whatever was
+// asked, which satisfies every rank.
 enum gk_prec {
-    GK_PREC_DEFAULT = 0,
-    GK_PREC_F32     = 10,
+    GK_PREC_DEFAULT   = 0,
+    GK_PREC_UNDEFINED = 0,
+    GK_PREC_F32       = 10,
+    GK_PREC_BF16      = 15,
+    GK_PREC_F16       = 20,
+    GK_PREC_Q8        = 30,
+    GK_PREC_Q4        = 40,
 };
 
 // Structural hints a graph builder can attach to an op.
@@ -443,6 +464,10 @@ struct gk_init_params {
 
 GK_API struct gk_ctx * gk_init(struct gk_init_params params);
 GK_API void            gk_free(struct gk_ctx * ctx);
+
+// Empties the arena without releasing it: every tensor and graph made in the
+// context is gone, and the next one starts at the beginning again.
+GK_API void            gk_reset(struct gk_ctx * ctx);
 
 GK_API size_t gk_used_mem(const struct gk_ctx * ctx);
 GK_API void   gk_set_no_alloc(struct gk_ctx * ctx, bool no_alloc);
@@ -560,6 +585,11 @@ GK_API struct gk_cgraph * gk_new_graph_custom(struct gk_ctx * ctx, size_t size, 
 
 GK_API void gk_build_forward_expand(struct gk_cgraph * graph, struct gk_tensor * tensor);
 
+// Adds a tensor and everything it depends on to the graph, in order, without
+// flagging any of it for evaluation: the node holds its place and its storage
+// and costs nothing at run time unless some later expand reaches it.
+GK_API void gk_build_forward_order(struct gk_cgraph * graph, struct gk_tensor * tensor);
+
 // Builds several alternative branches into one graph but flags only branch
 // `idx` for evaluation. The others hold their places, so a graph's topology
 // stays fixed while the computed path varies with the input - which is what
@@ -656,6 +686,9 @@ GK_API struct gk_tensor * gk_glu_split(struct gk_ctx *, struct gk_tensor * a,
 // the gpt-oss variant: clamped operands, a sigmoid with a temperature, +1 on the gate
 GK_API struct gk_tensor * gk_swiglu_oai(struct gk_ctx *, struct gk_tensor * a,
                                         struct gk_tensor * gate, float alpha, float limit);
+// silu(min(a, limit)) * clamp(b, -limit, limit): a is the activated side
+GK_API struct gk_tensor * gk_swiglu_clamp(struct gk_ctx *, struct gk_tensor * a,
+                                        struct gk_tensor * b, float limit);
 
 GK_API struct gk_tensor * gk_scale        (struct gk_ctx *, struct gk_tensor *, float s);
 GK_API struct gk_tensor * gk_scale_inplace(struct gk_ctx *, struct gk_tensor *, float s);
@@ -672,6 +705,23 @@ GK_API struct gk_tensor * gk_group_norm      (struct gk_ctx *, struct gk_tensor 
 GK_API struct gk_tensor * gk_mul_mat   (struct gk_ctx *, struct gk_tensor * a, struct gk_tensor * b);
 GK_API struct gk_tensor * gk_mul_mat_id(struct gk_ctx *, struct gk_tensor * as,
                                         struct gk_tensor * b, struct gk_tensor * ids);
+
+// Precision permissions on a matmul or a fused attention. The accumulator
+// precision of both lives where it always has; a source precision exists for
+// matmul operands only. Both setters return false for an op that carries no
+// such field, and the getters return GK_PREC_UNDEFINED.
+GK_API bool         gk_prec_set_acc(struct gk_tensor * a, enum gk_prec prec);
+GK_API bool         gk_prec_set_src(struct gk_tensor * a, enum gk_prec prec, int idx);
+GK_API enum gk_prec gk_prec_get_acc(const struct gk_tensor * a);
+GK_API enum gk_prec gk_prec_get_src(const struct gk_tensor * a, int idx);
+
+// dst[i0, i1, i2] = a[i0, i1, i2] * b[i0, ids[i1, i2]] - the multiplicative
+// twin of gk_add_id, and what a per-expert weight scale is applied with after
+// a gk_mul_mat_id. b is [a->ne[0], n] or [1, n]; a negative id leaves the row
+// as it is.
+GK_API struct gk_tensor * gk_mul_id(struct gk_ctx *, struct gk_tensor * a,
+                                    struct gk_tensor * b, struct gk_tensor * ids);
+
 GK_API struct gk_tensor * gk_out_prod   (struct gk_ctx *, struct gk_tensor * a, struct gk_tensor * b);
 
 GK_API struct gk_tensor * gk_reshape   (struct gk_ctx *, struct gk_tensor *, struct gk_tensor *);
@@ -730,6 +780,13 @@ GK_API struct gk_tensor * gk_rope_ext(struct gk_ctx *, struct gk_tensor * a, str
                                       float freq_base, float freq_scale, float ext_factor,
                                       float attn_factor, float beta_fast, float beta_slow);
 
+// Rotate channels [n_offs, n_offs + n_dims) of each row and copy the rest,
+// instead of the leading n_dims. n_offs is even; not for the vision mode.
+GK_API struct gk_tensor * gk_rope_set_offset  (struct gk_tensor * a, int n_offs);
+// Whether the YaRN correction bounds are rounded outward to whole dimensions
+// (the default) or used as the real numbers they are.
+GK_API struct gk_tensor * gk_rope_set_truncate(struct gk_tensor * a, bool truncate);
+
 // Rotary embedding from a precomputed pair table, the diffusion models'
 // flavor. `a` is [D, H, L, N] - a projection split into heads, rows packed,
 // any outer strides - and `pe` is [2, 2, D/2, L] holding [[cos, -sin],
@@ -744,6 +801,21 @@ GK_API struct gk_tensor * gk_rope_pe(struct gk_ctx *, struct gk_tensor * a, stru
 // pairs each position axis (time, height, width, extra) owns, and `pos`
 // carries four position ids per token. Mode is MROPE, IMROPE or VISION.
 GK_API struct gk_tensor * gk_rope_multi(struct gk_ctx *, struct gk_tensor * a, struct gk_tensor * pos,
+                                      struct gk_tensor * freq_factors,
+                                      int n_dims, int sections[GK_MROPE_SECTIONS], int mode,
+                                      int n_ctx_orig,
+                                      float freq_base, float freq_scale, float ext_factor,
+                                      float attn_factor, float beta_fast, float beta_slow);
+
+// The inverse rotations (GK_OP_ROPE_BACK): the same arguments as the forward
+// calls, the opposite angle. Applying one to the other's result restores the
+// input. CPU and CUDA.
+GK_API struct gk_tensor * gk_rope_ext_back(struct gk_ctx *, struct gk_tensor * a, struct gk_tensor * pos,
+                                      struct gk_tensor * freq_factors,
+                                      int n_dims, int mode, int n_ctx_orig,
+                                      float freq_base, float freq_scale, float ext_factor,
+                                      float attn_factor, float beta_fast, float beta_slow);
+GK_API struct gk_tensor * gk_rope_multi_back(struct gk_ctx *, struct gk_tensor * a, struct gk_tensor * pos,
                                       struct gk_tensor * freq_factors,
                                       int n_dims, int sections[GK_MROPE_SECTIONS], int mode,
                                       int n_ctx_orig,
@@ -771,6 +843,28 @@ GK_API struct gk_tensor * gk_flash_attn_ext(struct gk_ctx *,
 GK_API void         gk_flash_attn_ext_set_prec (struct gk_tensor * a, enum gk_prec prec);
 GK_API enum gk_prec gk_flash_attn_ext_get_prec (const struct gk_tensor * a);
 GK_API void         gk_flash_attn_ext_add_sinks(struct gk_tensor * a, struct gk_tensor * sinks);
+// like add_sinks, but may replace or (with NULL) remove them
+GK_API void         gk_flash_attn_ext_set_sinks(struct gk_tensor * a, struct gk_tensor * sinks);
+
+// Sparse attention: mask column c of stream s reads row kv_rows[c, s] of K and
+// V, and a negative entry is a column that is not there. kv_rows is i32
+// [n_cols, q->ne[3]], the mask is n_cols wide, and K and V are one stream
+// shared by all of the query's.
+GK_API struct gk_tensor * gk_flash_attn_ext_rows(struct gk_ctx *,
+                                            struct gk_tensor * q, struct gk_tensor * k,
+                                            struct gk_tensor * v, struct gk_tensor * mask,
+                                            struct gk_tensor * kv_rows,
+                                            float scale, float max_bias, float logit_softcap);
+
+// An upper bound on the key rows any query attends to, for a kernel that wants
+// to size something by it. A hint: the result does not depend on it.
+GK_API void gk_flash_attn_ext_set_n_kv_max(struct gk_tensor * a, int32_t n_kv_max);
+
+// Adds bias[bias_idxs[key, query], head, query] to the mask, in f32, after the
+// KQ scaling. Queries of all streams are flattened in stream order. Only the
+// indexed form has a kernel; (NULL, NULL) removes the bias.
+GK_API void gk_flash_attn_ext_set_bias(struct gk_tensor * a, struct gk_tensor * bias,
+                                       struct gk_tensor * bias_idxs);
 
 // --------------------------------------------------------------------------
 // recurrent layers
@@ -789,7 +883,7 @@ GK_API struct gk_tensor * gk_ssm_conv(struct gk_ctx *, struct gk_tensor * sx, st
 GK_API struct gk_tensor * gk_ssm_scan(struct gk_ctx *, struct gk_tensor * s, struct gk_tensor * x,
                                       struct gk_tensor * dt, struct gk_tensor * A,
                                       struct gk_tensor * B, struct gk_tensor * C,
-                                      struct gk_tensor * ids);
+                                      struct gk_tensor * ids, int64_t K);
 
 GK_API struct gk_tensor * gk_rwkv_wkv6(struct gk_ctx *, struct gk_tensor * k, struct gk_tensor * v,
                                        struct gk_tensor * r, struct gk_tensor * tf,
@@ -813,6 +907,21 @@ GK_API struct gk_tensor * gk_gated_delta_net(struct gk_ctx *, struct gk_tensor *
                                        struct gk_tensor * g, struct gk_tensor * beta,
                                        struct gk_tensor * state, int64_t K);
 
+// The same with a replay in front (all four of pend_k, pend_v, pend_gb, n_rep,
+// or none): sequence s first runs its n_rep[s] pending tokens - state updates
+// only, no output - and then the new ones. pend_k [S, H_k, n_pend, n_seqs],
+// pend_v [S, H, n_pend, n_seqs], pend_gb [g->ne[0], H, 2*n_pend, n_seqs] with
+// the gates in the first n_pend rows and the betas in the rest. With `keep`
+// the state written out is the one after the replay, not the final one. One
+// snapshot only.
+GK_API struct gk_tensor * gk_gated_delta_net_ext(struct gk_ctx *, struct gk_tensor * q,
+                                       struct gk_tensor * k, struct gk_tensor * v,
+                                       struct gk_tensor * g, struct gk_tensor * beta,
+                                       struct gk_tensor * state,
+                                       struct gk_tensor * pend_k, struct gk_tensor * pend_v,
+                                       struct gk_tensor * pend_gb, struct gk_tensor * n_rep,
+                                       bool keep);
+
 // forward substitution: solves A x = b for lower-triangular A
 GK_API struct gk_tensor * gk_solve_tri(struct gk_ctx *, struct gk_tensor * a, struct gk_tensor * b,
                                        bool left, bool lower, bool uni);
@@ -829,9 +938,31 @@ GK_API struct gk_tensor * gk_dsv4_hc_comb(struct gk_ctx *, struct gk_tensor * mi
                                        float eps, int32_t n_iter);
 GK_API struct gk_tensor * gk_dsv4_hc_pre (struct gk_ctx *, struct gk_tensor * x,
                                        struct gk_tensor * weights);
+// comb may be NULL for the identity: x*post + residual, stream for stream
 GK_API struct gk_tensor * gk_dsv4_hc_post(struct gk_ctx *, struct gk_tensor * x,
                                        struct gk_tensor * residual, struct gk_tensor * post,
                                        struct gk_tensor * comb);
+// the collapse with a per-element gate [n_embd, hc, n_tokens] in place of
+// per-stream weights: scale * sum_h x[i, h, t] * sigmoid(gate[i, h, t])
+GK_API struct gk_tensor * gk_dsv4_hc_pre_gated(struct gk_ctx *, struct gk_tensor * x,
+                                       struct gk_tensor * gate, float scale);
+
+// The mask of a top-k sparse attention: a copy of `mask` that keeps the cells
+// of the live picks and of `extra`, and is -inf everywhere else.
+//
+//   mask   [n_kv,   m1,  m2,  m3]   f16 or f32, broadcast to the rows of top_k
+//   top_k  [n_top,  ne1, ne2, ne3]  i32, the picks of each row
+//   score  [n_pick, ne1, ne2, ne3]  f32 or NULL: a pick is live when its score
+//                                   is above -inf; without it every pick is
+//   blocks [n_blk,  n_pick]         i32 or NULL: the cells each pick stands
+//                                   for; without it a pick is a cell
+//   extra  [n_extra, ne1, ne2, ne3] i32 or NULL: more cells to keep, per row
+//   result [n_kv,   ne1, ne2, ne3]  in mask's type
+//
+// Negative and out-of-range picks and cells are skipped.
+GK_API struct gk_tensor * gk_top_k_mask(struct gk_ctx *, struct gk_tensor * mask,
+                                       struct gk_tensor * top_k, struct gk_tensor * score,
+                                       struct gk_tensor * blocks, struct gk_tensor * extra);
 
 // --------------------------------------------------------------------------
 // custom ops - a caller-supplied kernel run as a graph node
@@ -1344,6 +1475,28 @@ typedef bool (*gk_sched_eval_callback)(struct gk_tensor * t, bool ask, void * us
 
 GK_API void gk_sched_set_eval_callback(struct gk_sched * sched,
                                        gk_sched_eval_callback callback, void * user_data);
+
+// Offered each host-memory weight a split is about to have staged onto its
+// backend, with the split's own nodes as `graph`. Returning true means the
+// callback has put what the split needs into `dst` itself - typically less
+// than all of it, which is the point - and the scheduler copies nothing.
+typedef bool (*gk_sched_copy_callback)(gk_backend_t backend, const struct gk_tensor * src,
+                                       struct gk_tensor * dst, struct gk_cgraph * graph,
+                                       void * user_data);
+
+GK_API void gk_sched_set_copy_callback(struct gk_sched * sched,
+                                       gk_sched_copy_callback callback, void * user_data);
+
+// Called when allocating a graph had to grow a buffer. `graph_size_changed`
+// separates the expected case, a graph of a different size than the last,
+// from the one worth looking into. `backend_ids_changed` is always false:
+// buffers here are sized by need and not by placement.
+typedef void (*gk_sched_realloc_callback)(struct gk_sched * sched, struct gk_cgraph * graph,
+                                          bool backend_ids_changed, bool graph_size_changed,
+                                          void * user_data);
+
+GK_API void gk_sched_set_realloc_callback(struct gk_sched * sched,
+                                          gk_sched_realloc_callback callback, void * user_data);
 
 #ifdef __cplusplus
 }

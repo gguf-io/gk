@@ -21,6 +21,9 @@
 
 #include "gk_cuda_ops.cuh"
 
+#define GK_SELECT_FN static __device__ __forceinline__
+#include "../gk_select_heap.h"
+
 #include <float.h>
 #include <stdlib.h>
 #include <string.h>
@@ -668,7 +671,7 @@ static __global__ void gk_cu_k_glu(gk_tview a, gk_tview b, bool has_b, gk_tview_
             case GK_GLU_OP_SITU:
                 r = 4.0f * tanhf(0.25f * act) / (1.0f + expf(-act)) * (25.0f * tanhf(mul * (1.0f / 25.0f)));
                 break;
-            default: {
+            case GK_GLU_OP_SWIGLU_OAI: {
                 // the gpt-oss variant: both operands clamped, a sigmoid with a
                 // temperature, and +1 on the gate
                 const float xv = fminf(act, limit);
@@ -677,6 +680,21 @@ static __global__ void gk_cu_k_glu(gk_tview a, gk_tview b, bool has_b, gk_tview_
                 r = g * (yv + 1.0f);
                 break;
             }
+            case GK_GLU_OP_SWIGLU_CLAMP: {
+                // the activated side is capped from above only, the gate on
+                // both sides; no temperature and no +1
+                const float xv = fminf(act, limit);
+                const float yv = fminf(fmaxf(mul, -limit), limit);
+                r = xv / (1.0f + expf(-xv)) * yv;
+                break;
+            }
+            default:
+                // Not an activation this kernel knows. supports_op declines
+                // every glu op that has no arm above, so this is unreachable;
+                // it is spelled out so that a new enumerator can never run as
+                // somebody else's formula.
+                r = 0.0f;
+                break;
         }
 
         gk_cu_set(d, x.i0, x.i1, x.i2, x.i3, r);
@@ -735,7 +753,7 @@ static __global__ void gk_cu_k_norm(gk_tview a, gk_tview_mut d, int kind, float 
     // kind 0 is RMS_NORM, kind 2 is L2_NORM: the same sum, different divisor
     const float scale = kind == 0
         ? rsqrtf(total / (float) n + eps)
-        : rsqrtf(fmaxf(total, eps));
+        : 1.0f / fmaxf(sqrtf(total), eps); // eps bounds the norm, not its square
 
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
         gk_cu_set(d, i, i1, i2, i3, gk_cu_get(a, i, i1, i2, i3) * scale);
@@ -845,7 +863,7 @@ static __global__ void gk_cu_k_norm_short(gk_tview a, gk_tview_mut d, int kind, 
     const float total = gk_cu_lanes_sum(sumsq, lanes);
     const float scale = kind == 0
         ? rsqrtf(total / (float) n + eps)
-        : rsqrtf(fmaxf(total, eps));
+        : 1.0f / fmaxf(sqrtf(total), eps); // eps bounds the norm, not its square
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1534,8 +1552,29 @@ static __global__ void gk_cu_k_add_id(gk_tview a, gk_tview b, gk_tview ids,
 
         const int32_t row = *(const int32_t *) (ids.data + x.i1 * ids.nb[0] + x.i2 * ids.nb[1]);
 
+        const float va = gk_cu_get(a, x.i0, x.i1, x.i2, x.i3);
+
+        // a negative id selects nothing, and nothing is added - or read
         gk_cu_set(d, x.i0, x.i1, x.i2, x.i3,
-                  gk_cu_get(a, x.i0, x.i1, x.i2, x.i3) + gk_cu_get(b, x.i0, row, 0, 0));
+                  row < 0 ? va : va + gk_cu_get(b, x.i0, row, 0, 0));
+    }
+}
+
+// The multiplicative twin: each row scaled by the factors its id selects, one
+// per channel ([n, n_expert]) or one for the whole row ([1, n_expert]).
+static __global__ void gk_cu_k_mul_id(gk_tview a, gk_tview b, gk_tview ids,
+                                      gk_tview_mut d, int64_t n) {
+    const bool per_channel = b.ne[0] != 1;
+
+    GK_CU_FLAT_LOOP(n) {
+        const gk_cu_idx x = gk_cu_decompose(k, d.ne);
+
+        const int32_t row = *(const int32_t *) (ids.data + x.i1 * ids.nb[0] + x.i2 * ids.nb[1]);
+
+        const float va = gk_cu_get(a, x.i0, x.i1, x.i2, x.i3);
+
+        gk_cu_set(d, x.i0, x.i1, x.i2, x.i3,
+                  row < 0 ? va : va * gk_cu_get(b, per_channel ? x.i0 : 0, row, 0, 0));
     }
 }
 
@@ -1646,6 +1685,8 @@ struct gk_cu_rope_params {
     bool  mrope;
     bool  vision;
     bool  imrope;
+    int   n_offs;     // the first rotated channel; everything before it passes through
+    float sin_sign;   // -1 for ROPE_BACK: the same rotation by the opposite angle
 };
 
 static __device__ __forceinline__ float gk_cu_rope_ramp(float low, float high, int i) {
@@ -1743,7 +1784,12 @@ static __global__ void gk_cu_k_rope(gk_tview a, const int32_t * pos, const float
         // pairs (i, i + n_dims) across the full width
         const int64_t offset = p.vision ? p.n_dims
                              : (p.neox || p.mrope) ? p.n_dims / 2 : 1;
-        const int64_t ic = (p.neox || p.mrope) ? ip : i0;
+        //
+        // The angle is that of a rotation that started at channel 0; an offset
+        // moves only where it lands.
+        const int64_t ic = p.n_offs + ((p.neox || p.mrope) ? ip : i0);
+
+        sin_t *= p.sin_sign;
 
         const float x0 = gk_cu_get(a, ic, i1, i2, i3);
         const float x1 = gk_cu_get(a, ic + offset, i1, i2, i3);
@@ -1753,15 +1799,16 @@ static __global__ void gk_cu_k_rope(gk_tview a, const int32_t * pos, const float
     }
 }
 
-// Channels at or past n_dims are not rotated and pass through. A separate
-// kernel rather than a branch in the one above, so the rotation kernel stays
-// one thread per pair with no idle lanes.
+// Channels outside [n_offs, n_offs + n_dims) are not rotated and pass through.
+// A separate kernel rather than a branch in the one above, so the rotation
+// kernel stays one thread per pair with no idle lanes.
 static __global__ void gk_cu_k_rope_passthrough(gk_tview a, gk_tview_mut d,
-                                                int n_dims, int64_t n) {
+                                                int n_offs, int n_dims, int64_t n) {
     GK_CU_FLAT_LOOP(n) {
         const int64_t width = d.ne[0] - n_dims;
         const int64_t ir = k / width;
-        const int64_t i0 = n_dims + k % width;
+        const int64_t j  = k % width;
+        const int64_t i0 = j < n_offs ? j : j + n_dims;
 
         int64_t i1, i2, i3;
         gk_cu_unrow(ir, d.ne, &i1, &i2, &i3);
@@ -1930,6 +1977,48 @@ static __global__ void gk_cu_k_argsort(gk_tview a, gk_tview_mut d,
         for (int64_t i = threadIdx.x; i < k_out; i += blockDim.x) {
             *(int32_t *) (gk_cu_row(d, i1, i2, i3) + i * d.nb[0]) = s.idx[i];
         }
+    }
+}
+
+// top_k, exactly as the CPU pass selects: one thread walks one row with the
+// shared heap selection (gk_select_heap.h), using the destination row as the
+// heap. Which of several equal values is picked is part of the result - an
+// indexer builds its attention mask from the picks - and a sorting network
+// orders equals its own way, so top_k does not go through one. Sequential in
+// the row width, parallel over rows; a router row is a few hundred wide and a
+// vocabulary row is one scan.
+struct gk_cu_val_row {
+    gk_tview a;
+    int64_t  i1, i2, i3;
+    __device__ __forceinline__ float operator()(int32_t i) const {
+        return gk_cu_get(a, i, i1, i2, i3);
+    }
+};
+
+static __global__ void gk_cu_k_top_k_exact(gk_tview a, gk_tview_mut d,
+                                           int64_t n, int64_t k_out, int64_t n_rows) {
+    const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (ir >= n_rows) {
+        return;
+    }
+
+    int64_t i1, i2, i3;
+    gk_cu_unrow(ir, d.ne, &i1, &i2, &i3);
+
+    gk_cu_val_row val;
+    val.a  = a;
+    val.i1 = i1;
+    val.i2 = i2;
+    val.i3 = i3;
+
+    int32_t * out = (int32_t *) gk_cu_row(d, i1, i2, i3);
+
+    gk_select_top_k(n, k_out, out, val);
+
+    // top_k promises no order, and says so by breaking the one it happens
+    // to have - the same swap the CPU pass makes, so the two agree.
+    if (k_out > 1) {
+        const int32_t t = out[0]; out[0] = out[1]; out[1] = t;
     }
 }
 
@@ -3298,6 +3387,23 @@ static __device__ __forceinline__ float gk_cu_warp_sum_w(float x) {
     return x;
 }
 
+// The replay: tokens whose state updates were deferred, run ahead of the new
+// ones. `pk` is NULL when the node has none. The gates sit in the first
+// n_pend rows of pend_gb and the betas in the rest; n_rep says, per sequence,
+// how many of the pending rows are real. With `keep` the state that goes out
+// is the one after the replay, and the new tokens run on a copy.
+struct gk_cu_gdn_replay {
+    const char *    pk;
+    const char *    pv;
+    const char *    pgb;
+    const int32_t * n_rep;
+    int64_t pk_nb[4];
+    int64_t pv_nb[4];
+    int64_t pgb_nb[4];
+    int64_t n_pend;
+    bool    keep;
+};
+
 template <int S_v, bool kda>
 static __global__ void
 __launch_bounds__((S_v < GK_WARP_SIZE ? S_v : GK_WARP_SIZE) * GK_CU_GDN_WARPS, 2)
@@ -3307,7 +3413,8 @@ gk_cu_k_gated_delta_net_col(gk_tview q, gk_tview k_t, gk_tview v,
                             float * attn_base, float * state_base,
                             int64_t H, int64_t n_tokens,
                             int64_t snap_elems, int64_t K,
-                            int64_t rq3, int64_t rk3, float scale) {
+                            int64_t rq3, int64_t rk3, float scale,
+                            gk_cu_gdn_replay rp) {
     constexpr int WS  = S_v < GK_WARP_SIZE ? S_v : GK_WARP_SIZE;
     constexpr int RPL = S_v / WS; // rows of the column per lane
 
@@ -3333,13 +3440,51 @@ gk_cu_k_gated_delta_net_col(gk_tview q, gk_tview k_t, gk_tview v,
         s_reg[r] = s0[r * WS + lane];
     }
 
-    if (n_tokens == 0) {
-        // the generic kernel's copy-through: slot 0 carries s0 unchanged
+    if (rp.pk != NULL) {
+        const int64_t n_r = rp.n_rep[iv3];
+
+        const char * pk  = rp.pk  + iv3 * rp.pk_nb[3]  + ik1 * rp.pk_nb[1];
+        const char * pv  = rp.pv  + iv3 * rp.pv_nb[3]  + iv1 * rp.pv_nb[1];
+        const char * pgb = rp.pgb + iv3 * rp.pgb_nb[3] + iv1 * rp.pgb_nb[1];
+
+        // the same update as the token loop below, with no read-out
+        for (int64_t t = 0; t < n_r && t < rp.n_pend; ++t) {
+            const float * k_d = (const float *) (pk  + t * rp.pk_nb[2]);
+            const float * v_d = (const float *) (pv  + t * rp.pv_nb[2]);
+            const float * g_d = (const float *) (pgb + t * rp.pgb_nb[2]);
+
+            const float beta_v = *(const float *) (pgb + (rp.n_pend + t) * rp.pgb_nb[2]);
+
+            const float dg = kda ? 0.0f : expf(g_d[0]);
+
+            float k_reg[RPL];
+            float part = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) {
+                const int i = r * WS + lane;
+                k_reg[r]  = k_d[i];
+                s_reg[r] *= kda ? expf(g_d[i]) : dg;
+                part     += s_reg[r] * k_reg[r];
+            }
+            const float dj = (v_d[col] - gk_cu_warp_sum_w<WS>(part)) * beta_v;
+
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) {
+                s_reg[r] += k_reg[r] * dj;
+            }
+        }
+    }
+
+    if (n_tokens == 0 || rp.keep) {
+        // Slot 0 carries the state as it stands here: s0 unchanged when there
+        // is nothing to run, the replayed state when that is what is kept.
 #pragma unroll
         for (int r = 0; r < RPL; ++r) {
             snap0[r * WS + lane] = s_reg[r];
         }
-        return;
+        if (n_tokens == 0) {
+            return;
+        }
     }
 
     for (int64_t t = 0; t < n_tokens; ++t) {
@@ -3387,7 +3532,7 @@ gk_cu_k_gated_delta_net_col(gk_tview q, gk_tview k_t, gk_tview v,
         // snapshot slot s holds the state s tokens back; slot 0, written on
         // the last token, is the final state every caller reads
         const int64_t slot = n_tokens - 1 - t;
-        if (slot < K) {
+        if (slot < K && !rp.keep) {
             float * snap = snap0 + slot * snap_elems;
 #pragma unroll
             for (int r = 0; r < RPL; ++r) {
@@ -3410,6 +3555,84 @@ gk_cu_k_gated_delta_net_col(gk_tview q, gk_tview k_t, gk_tview v,
 // Every step is per-row except the per-channel decay, whose factors are
 // indexed by the other axis and so are shared across rows. That is the only
 // barrier in the loop, and the scalar-gate form does not need even that.
+// One token of the rule on the working state, for the generic kernel: every
+// warp walks its rows. `q_d` is NULL for a replayed token, which updates the
+// state and reads nothing out; `snap` is where this token's state is also
+// copied, or NULL.
+static __device__ __forceinline__ void gk_cu_gdn_step(float * s_work, float * decay,
+                                                      const float * k_d, const float * v_d,
+                                                      const float * g_d, float beta_v,
+                                                      const float * q_d, float * attn,
+                                                      float * snap, int64_t S, bool kda,
+                                                      float scale) {
+    const int lane    = threadIdx.x % GK_WARP_SIZE;
+    const int warp    = threadIdx.x / GK_WARP_SIZE;
+    const int n_warps = blockDim.x / GK_WARP_SIZE;
+
+    if (kda) {
+        for (int64_t i = threadIdx.x; i < S; i += blockDim.x) {
+            decay[i] = expf(g_d[i]);
+        }
+        __syncthreads();
+    }
+
+    for (int64_t j = warp; j < S; j += n_warps) {
+        float * row = s_work + j * S;
+
+        // decay: per channel for KDA, one scalar otherwise
+        if (kda) {
+            for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
+                row[i] *= decay[i];
+            }
+        } else {
+            const float dg = expf(g_d[0]);
+            for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
+                row[i] *= dg;
+            }
+        }
+
+        // how far the state's prediction of v misses, then the rank-one
+        // update that closes the gap
+        float part = 0.0f;
+        for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
+            part += row[i] * k_d[i];
+        }
+        const float dj = (v_d[j] - gk_cu_warp_sum(part)) * beta_v;
+
+        for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
+            row[i] += k_d[i] * dj;
+        }
+
+        if (q_d != NULL) {
+            // read the state out against q
+            float acc = 0.0f;
+            for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
+                acc += row[i] * q_d[i];
+            }
+            const float outv = gk_cu_warp_sum(acc);
+
+            if (lane == 0) {
+                attn[j] = outv * scale;
+            }
+        }
+
+        if (snap != NULL) {
+            for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
+                snap[j * S + i] = row[i];
+            }
+        }
+    }
+
+    // The decay buffer is rewritten at the top of the next token, and the
+    // rows above are still reading this one's.
+    if (kda) {
+        __syncthreads();
+    }
+}
+
+// `side`, when given, is S*S floats per (head, sequence) of working state for
+// the `keep` form, whose slot 0 holds the replayed state while the new tokens
+// run somewhere else.
 static __global__ void gk_cu_k_gated_delta_net(gk_tview q, gk_tview k_t, gk_tview v,
                                                gk_tview g, gk_tview beta,
                                                const float * s_in, int64_t s_in_stride3,
@@ -3417,23 +3640,21 @@ static __global__ void gk_cu_k_gated_delta_net(gk_tview q, gk_tview k_t, gk_tvie
                                                int64_t S, int64_t H, int64_t n_tokens,
                                                int64_t snap_elems, int64_t K,
                                                int64_t rq3, int64_t rk3, bool kda,
-                                               float scale) {
+                                               float scale,
+                                               gk_cu_gdn_replay rp, float * side) {
     extern __shared__ float gk_cu_gdn_decay[]; // S floats, only used when kda
 
     const int64_t iv1 = blockIdx.x; // head
     const int64_t iv3 = blockIdx.y; // sequence
-
-    const int lane    = threadIdx.x % GK_WARP_SIZE;
-    const int warp    = threadIdx.x / GK_WARP_SIZE;
-    const int n_warps = blockDim.x / GK_WARP_SIZE;
 
     const int64_t iq1 = iv1 % q.ne[1];
     const int64_t ik1 = iv1 % k_t.ne[1];
     const int64_t iq3 = iv3 / rq3;
     const int64_t ik3 = iv3 / rk3;
 
-    // slot 0 of the output doubles as the working state
-    float * s_work = state_base + (iv3 * H + iv1) * S * S;
+    // slot 0 of the output doubles as the working state, unless it is kept
+    float * s_slot = state_base + (iv3 * H + iv1) * S * S;
+    float * s_work = rp.keep ? side + (iv3 * H + iv1) * S * S : s_slot;
 
     // The handed-in state, indexed the way the CPU pass indexes it: flat
     // within a sequence, with only the sequence axis carrying a stride.
@@ -3443,6 +3664,33 @@ static __global__ void gk_cu_k_gated_delta_net(gk_tview q, gk_tview k_t, gk_tvie
     }
     __syncthreads();
 
+    if (rp.pk != NULL) {
+        const int64_t n_r = rp.n_rep[iv3];
+
+        const char * pk  = rp.pk  + iv3 * rp.pk_nb[3]  + ik1 * rp.pk_nb[1];
+        const char * pv  = rp.pv  + iv3 * rp.pv_nb[3]  + iv1 * rp.pv_nb[1];
+        const char * pgb = rp.pgb + iv3 * rp.pgb_nb[3] + iv1 * rp.pgb_nb[1];
+
+        for (int64_t t = 0; t < n_r && t < rp.n_pend; ++t) {
+            gk_cu_gdn_step(s_work, gk_cu_gdn_decay,
+                           (const float *) (pk  + t * rp.pk_nb[2]),
+                           (const float *) (pv  + t * rp.pv_nb[2]),
+                           (const float *) (pgb + t * rp.pgb_nb[2]),
+                           *(const float *) (pgb + (rp.n_pend + t) * rp.pgb_nb[2]),
+                           NULL, NULL, NULL, S, kda, scale);
+        }
+
+        if (rp.keep) {
+            // every warp has finished its rows of the last replayed token
+            __syncthreads();
+            for (int64_t e = threadIdx.x; e < S * S; e += blockDim.x) {
+                s_slot[e] = s_work[e];
+            }
+            // and the copy is done before any warp moves the state on
+            __syncthreads();
+        }
+    }
+
     for (int64_t t = 0; t < n_tokens; ++t) {
         const int64_t q_off = iq3 * q.nb[3]    + t * q.nb[2]    + iq1 * q.nb[1];
         const int64_t k_off = ik3 * k_t.nb[3]  + t * k_t.nb[2]  + ik1 * k_t.nb[1];
@@ -3450,74 +3698,22 @@ static __global__ void gk_cu_k_gated_delta_net(gk_tview q, gk_tview k_t, gk_tvie
         const int64_t g_off = iv3 * g.nb[3]    + t * g.nb[2]    + iv1 * g.nb[1];
         const int64_t b_off = iv3 * beta.nb[3] + t * beta.nb[2] + iv1 * beta.nb[1];
 
-        const float * q_d = (const float *) (q.data   + q_off);
-        const float * k_d = (const float *) (k_t.data + k_off);
-        const float * v_d = (const float *) (v.data   + v_off);
-        const float * g_d = (const float *) (g.data   + g_off);
-
         const float beta_v = *(const float *) (beta.data + b_off);
 
-        if (kda) {
-            for (int64_t i = threadIdx.x; i < S; i += blockDim.x) {
-                gk_cu_gdn_decay[i] = expf(g_d[i]);
-            }
-            __syncthreads();
-        }
-
-        for (int64_t j = warp; j < S; j += n_warps) {
-            float * row = s_work + j * S;
-
-            // decay: per channel for KDA, one scalar otherwise
-            if (kda) {
-                for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
-                    row[i] *= gk_cu_gdn_decay[i];
-                }
-            } else {
-                const float dg = expf(g_d[0]);
-                for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
-                    row[i] *= dg;
-                }
-            }
-
-            // how far the state's prediction of v misses, then the rank-one
-            // update that closes the gap
-            float part = 0.0f;
-            for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
-                part += row[i] * k_d[i];
-            }
-            const float dj = (v_d[j] - gk_cu_warp_sum(part)) * beta_v;
-
-            for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
-                row[i] += k_d[i] * dj;
-            }
-
-            // read the state out against q
-            float acc = 0.0f;
-            for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
-                acc += row[i] * q_d[i];
-            }
-            const float outv = gk_cu_warp_sum(acc);
-
-            if (lane == 0) {
-                attn_base[(iv3 * n_tokens * H + iv1) * S + t * S * H + j] = outv * scale;
-            }
-
-            if (K > 1) {
-                const int64_t slot = n_tokens - 1 - t;
-                if (slot > 0 && slot < K) {
-                    float * snap = state_base + slot * snap_elems + (iv3 * H + iv1) * S * S;
-                    for (int64_t i = lane; i < S; i += GK_WARP_SIZE) {
-                        snap[j * S + i] = row[i];
-                    }
-                }
+        float * snap = NULL;
+        if (K > 1) {
+            const int64_t slot = n_tokens - 1 - t;
+            if (slot > 0 && slot < K) {
+                snap = state_base + slot * snap_elems + (iv3 * H + iv1) * S * S;
             }
         }
 
-        // The decay buffer is rewritten at the top of the next token, and the
-        // rows above are still reading this one's.
-        if (kda) {
-            __syncthreads();
-        }
+        gk_cu_gdn_step(s_work, gk_cu_gdn_decay,
+                       (const float *) (k_t.data + k_off), (const float *) (v.data + v_off),
+                       (const float *) (g.data + g_off), beta_v,
+                       (const float *) (q.data + q_off),
+                       attn_base + (iv3 * n_tokens * H + iv1) * S + t * S * H,
+                       snap, S, kda, scale);
     }
 }
 
@@ -3529,18 +3725,19 @@ static void gk_cu_gdn_col_launch(bool kda, int64_t H, int64_t n_seqs, cudaStream
                                  const float * s_in, int64_t s_in_stride3,
                                  float * attn_base, float * state_base,
                                  int64_t n_tokens, int64_t snap_elems, int64_t K,
-                                 int64_t rq3, int64_t rk3, float scale) {
+                                 int64_t rq3, int64_t rk3, float scale,
+                                 gk_cu_gdn_replay rp) {
     constexpr int WS = S_v < GK_WARP_SIZE ? S_v : GK_WARP_SIZE;
     dim3 grid((unsigned) H, (unsigned) n_seqs, (unsigned) (S_v / GK_CU_GDN_WARPS));
     dim3 block(WS, GK_CU_GDN_WARPS, 1);
     if (kda) {
         gk_cu_k_gated_delta_net_col<S_v, true><<<grid, block, 0, stream>>>(
             q, k, v, g, beta, s_in, s_in_stride3, attn_base, state_base,
-            H, n_tokens, snap_elems, K, rq3, rk3, scale);
+            H, n_tokens, snap_elems, K, rq3, rk3, scale, rp);
     } else {
         gk_cu_k_gated_delta_net_col<S_v, false><<<grid, block, 0, stream>>>(
             q, k, v, g, beta, s_in, s_in_stride3, attn_base, state_base,
-            H, n_tokens, snap_elems, K, rq3, rk3, scale);
+            H, n_tokens, snap_elems, K, rq3, rk3, scale, rp);
     }
 }
 
@@ -3565,7 +3762,8 @@ static __global__ void gk_cu_k_ssm_scan(const char * s_in, const char * x, const
                                         int64_t s_nb3, int64_t x_nb2, int64_t x_nb3,
                                         int64_t dt_nb1, int64_t dt_nb2,
                                         int64_t bc_nb2, int64_t bc_nb3,
-                                        int64_t s_off, bool one_decay_per_head, int64_t n) {
+                                        int64_t s_off, bool one_decay_per_head,
+                                        int64_t K, int64_t ns, int64_t n) {
     GK_UNUSED(ng);
 
     GK_CU_FLAT_LOOP(n) {
@@ -3620,9 +3818,574 @@ static __global__ void gk_cu_k_ssm_scan(const char * s_in, const char * x, const
 
             y[ii] = sum;
 
+            // The state `slot` tokens before the last one, copied out as it
+            // goes by. Slot 0 is the working state itself; with fewer tokens
+            // than snapshots the older slots are left as the caller had them,
+            // which is what the CPU pass does.
+            const int64_t slot = nt - 1 - i2;
+            if (K > 1 && slot > 0 && slot < K) {
+                float * snap = (float *) (dst + s_off + (slot * ns + i3) * s_nb3) + ii * nc;
+                for (int64_t i0 = 0; i0 < nc; ++i0) {
+                    snap[i0] = s[i0];
+                }
+            }
+
             s0 = s; // from here on the state chains through the result
         }
     }
+}
+
+// --------------------------------------------------------------------------
+// DeepSeek V4 hyper-connections
+//
+// Three small kernels, each a transcription of the CPU pass: the operands are
+// f32 and read through their own strides, exactly as the CPU reads them.
+// --------------------------------------------------------------------------
+
+#define GK_CU_DSV4_HC 4
+
+static __device__ __forceinline__ float gk_cu_f32_at(const gk_tview & t, int64_t i0,
+                                                     int64_t i1, int64_t i2, int64_t i3) {
+    return *(const float *) (t.data + i0 * t.nb[0] + i1 * t.nb[1] + i2 * t.nb[2] + i3 * t.nb[3]);
+}
+
+static __device__ __forceinline__ int32_t gk_cu_i32_at(const gk_tview & t, int64_t i0,
+                                                       int64_t i1, int64_t i2, int64_t i3) {
+    return *(const int32_t *) (t.data + i0 * t.nb[0] + i1 * t.nb[1] + i2 * t.nb[2] + i3 * t.nb[3]);
+}
+
+// The sparse-attention indexer's score pass: for every (key, token) the
+// rectified q.k of each indexer head, weighted and summed, plus the mask. A
+// thread an output cell, summing in the order the CPU pass does. The keys come
+// straight from a cache, so they are read through their type.
+//   q    [n_embd, n_head, n_tokens, n_stream] f32
+//   key  [n_embd, 1,      n_kv,     n_stream] any float type
+//   w    [n_head, n_tokens, 1,      n_stream] f32, prescaled by the caller
+//   m    [n_kv,   n_tokens, 1,      n_stream or 1] f16
+//   d    [n_kv,   n_tokens, 1,      n_stream] f32
+static __global__ void gk_cu_k_lightning_indexer(gk_tview q, gk_tview key, gk_tview w, gk_tview m,
+                                                 gk_tview_mut d, int64_t n) {
+    const int64_t n_embd   = q.ne[0];
+    const int64_t n_head   = q.ne[1];
+    const int64_t n_tokens = q.ne[2];
+    const int64_t n_kv     = key.ne[2];
+
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t ik = k % n_kv;
+        const int64_t it = (k / n_kv) % n_tokens;
+        const int64_t is = k / (n_kv * n_tokens);
+
+        const char * key_row = key.data + ik * key.nb[2] + is * key.nb[3];
+
+        float score = 0.0f;
+        for (int64_t ih = 0; ih < n_head; ++ih) {
+            const char * q_row = q.data + ih * q.nb[1] + it * q.nb[2] + is * q.nb[3];
+
+            float qk = 0.0f;
+            if (key.type == GKT_F32) {
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    qk += *(const float *) (q_row + i * q.nb[0]) *
+                          *(const float *) (key_row + i * key.nb[0]);
+                }
+            } else if (key.type == GKT_F16) {
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    qk += *(const float *) (q_row + i * q.nb[0]) *
+                          __half2float(*(const __half *) (key_row + i * key.nb[0]));
+                }
+            } else {
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    qk += *(const float *) (q_row + i * q.nb[0]) * gk_cu_get(key, i, 0, ik, is);
+                }
+            }
+
+            score += fmaxf(qk, 0.0f) * gk_cu_f32_at(w, ih, it, 0, is);
+        }
+
+        *(float *) (d.data + ik * d.nb[0] + it * d.nb[1] + is * d.nb[3]) =
+            score + gk_cu_get(m, ik, it, 0, is % m.ne[3]);
+    }
+}
+
+// The streams of a token folded into one: weighted per stream per token, or -
+// gated - per element through a sigmoid, with a scale on the sum.
+static __global__ void gk_cu_k_dsv4_hc_pre(gk_tview x, gk_tview w, gk_tview_mut d,
+                                           float scale, bool gated, int64_t n) {
+    const int64_t n_embd = x.ne[0];
+    const int64_t hc     = x.ne[1];
+
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t i0 = k % n_embd;
+        const int64_t it = k / n_embd;
+
+        float sum = 0.0f;
+        for (int64_t ih = 0; ih < hc; ++ih) {
+            const float xv = gk_cu_f32_at(x, i0, ih, it, 0);
+            if (gated) {
+                sum += xv / (1.0f + expf(-gk_cu_f32_at(w, i0, ih, it, 0)));
+            } else {
+                sum += xv * gk_cu_f32_at(w, ih, it, 0, 0);
+            }
+        }
+
+        // the plain form carries no scale
+        *(float *) (d.data + i0 * d.nb[0] + it * d.nb[1]) = gated ? scale * sum : sum;
+    }
+}
+
+// Each stream's new value: the block output through its post weight, plus the
+// residual streams through the mixing matrix - or, with no matrix, its own.
+static __global__ void gk_cu_k_dsv4_hc_post(gk_tview x, gk_tview res, gk_tview post,
+                                            gk_tview comb, bool has_comb,
+                                            gk_tview_mut d, int64_t n) {
+    const int64_t n_embd = x.ne[0];
+    const int64_t hc     = res.ne[1];
+
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t i0 = k % n_embd;
+        const int64_t id = (k / n_embd) % hc;
+        const int64_t it = k / (n_embd * hc);
+
+        float sum = gk_cu_f32_at(x, i0, it, 0, 0) * gk_cu_f32_at(post, id, it, 0, 0);
+
+        if (!has_comb) {
+            sum += gk_cu_f32_at(res, i0, id, it, 0);
+        } else {
+            for (int64_t is = 0; is < hc; ++is) {
+                sum += gk_cu_f32_at(res, i0, is, it, 0) * gk_cu_f32_at(comb, id, is, it, 0);
+            }
+        }
+
+        *(float *) (d.data + i0 * d.nb[0] + id * d.nb[1] + it * d.nb[2]) = sum;
+    }
+}
+
+// The mixing matrix of a token: a softmax per source stream, then a short
+// Sinkhorn-style alternation of column and row normalisation. Sixteen numbers
+// a token, so one thread does a token's whole matrix in registers.
+static __global__ void gk_cu_k_dsv4_hc_comb(gk_tview mixes, gk_tview scale, gk_tview base,
+                                            gk_tview_mut d, float eps, int n_iter, int64_t n) {
+    const int hc       = GK_CU_DSV4_HC;
+    const int comb_off = 2 * GK_CU_DSV4_HC;
+
+    const float scale_comb = gk_cu_f32_at(scale, 2, 0, 0, 0);
+
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t it = k;
+
+        float comb[GK_CU_DSV4_HC * GK_CU_DSV4_HC];
+
+        for (int j = 0; j < hc; ++j) {
+            float mx = -INFINITY;
+            for (int i = 0; i < hc; ++i) {
+                const int idx = i + hc * j;
+                comb[idx] = gk_cu_f32_at(mixes, comb_off + idx, it, 0, 0) * scale_comb
+                          + gk_cu_f32_at(base, comb_off + idx, 0, 0, 0);
+                mx = fmaxf(mx, comb[idx]);
+            }
+
+            float sum = 0.0f;
+            for (int i = 0; i < hc; ++i) {
+                const float e = expf(comb[i + hc * j] - mx);
+                comb[i + hc * j] = e;
+                sum += e;
+            }
+
+            const float inv = 1.0f / sum;
+            for (int i = 0; i < hc; ++i) {
+                comb[i + hc * j] = comb[i + hc * j] * inv + eps;
+            }
+        }
+
+        // columns, then (rows, columns) for every further iteration
+        for (int pass = 0; pass < 2 * n_iter - 1; ++pass) {
+            if ((pass & 1) == 0) {
+                for (int i = 0; i < hc; ++i) {
+                    float sum = eps;
+                    for (int j = 0; j < hc; ++j) {
+                        sum += comb[i + hc * j];
+                    }
+                    const float inv = 1.0f / sum;
+                    for (int j = 0; j < hc; ++j) {
+                        comb[i + hc * j] *= inv;
+                    }
+                }
+            } else {
+                for (int j = 0; j < hc; ++j) {
+                    float sum = eps;
+                    for (int i = 0; i < hc; ++i) {
+                        sum += comb[i + hc * j];
+                    }
+                    const float inv = 1.0f / sum;
+                    for (int i = 0; i < hc; ++i) {
+                        comb[i + hc * j] *= inv;
+                    }
+                }
+            }
+        }
+
+        for (int j = 0; j < hc; ++j) {
+            for (int i = 0; i < hc; ++i) {
+                *(float *) (d.data + i * d.nb[0] + j * d.nb[1] + it * d.nb[2]) = comb[i + hc * j];
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------
+// top-k sparse attention
+//
+// A copy of the mask with everything but the chosen cells set to -inf. Two
+// launches on one stream: the fill, then one thread per (row, candidate cell)
+// that copies the mask's own bits back over the cells that survive. Two picks
+// naming the same cell write the same bits, so the order between them does not
+// matter; the result is in the mask's type with no float round trip, as on the
+// CPU.
+// --------------------------------------------------------------------------
+
+static __global__ void gk_cu_k_fill_neg_inf(gk_tview_mut d, int64_t n) {
+    GK_CU_FLAT_LOOP(n) {
+        const gk_cu_idx x = gk_cu_decompose(k, d.ne);
+        char * p = gk_cu_row(d, x.i1, x.i2, x.i3) + x.i0 * d.nb[0];
+        if (d.type == GKT_F16) {
+            *(uint16_t *) p = 0xFC00u;   // -inf
+        } else {
+            *(float *) p = -INFINITY;
+        }
+    }
+}
+
+static __global__ void gk_cu_k_top_k_mask_keep(gk_tview mask, gk_tview top_k,
+                                               gk_tview score, bool has_score,
+                                               gk_tview blocks, bool has_blocks,
+                                               gk_tview extra, bool has_extra,
+                                               gk_tview_mut d, int64_t n_pick, int64_t n) {
+    const int64_t n_kv    = mask.ne[0];
+    const int64_t n_top   = top_k.ne[0];
+    const int64_t n_blk   = has_blocks ? blocks.ne[0] : 1;
+    const int64_t n_extra = has_extra ? extra.ne[0] : 0;
+    const int64_t n_slot  = n_top * n_blk + n_extra;
+
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t ir = k / n_slot;
+        const int64_t s  = k % n_slot;
+
+        int64_t i1, i2, i3;
+        gk_cu_unrow(ir, d.ne, &i1, &i2, &i3);
+
+        int32_t cell;
+        if (s < n_top * n_blk) {
+            const int32_t p = gk_cu_i32_at(top_k, s / n_blk, i1, i2, i3);
+            if (p < 0 || p >= n_pick) {
+                continue;
+            }
+            // a pick that was never a candidate; NaN included
+            if (has_score && !(gk_cu_f32_at(score, p, i1, i2, i3) > -INFINITY)) {
+                continue;
+            }
+            cell = has_blocks ? gk_cu_i32_at(blocks, s % n_blk, p, 0, 0) : p;
+        } else {
+            cell = gk_cu_i32_at(extra, s - n_top * n_blk, i1, i2, i3);
+        }
+
+        if (cell < 0 || cell >= n_kv) {
+            continue;
+        }
+
+        const char * src = gk_cu_row(mask, i1 % mask.ne[1], i2 % mask.ne[2], i3 % mask.ne[3]);
+        char *       dst = gk_cu_row(d, i1, i2, i3);
+
+        if (d.type == GKT_F16) {
+            ((uint16_t *) dst)[cell] = ((const uint16_t *) src)[cell];
+        } else {
+            ((uint32_t *) dst)[cell] = ((const uint32_t *) src)[cell];
+        }
+    }
+}
+
+// --------------------------------------------------------------------------
+// internal ops - a custom node with no function, known by name
+// --------------------------------------------------------------------------
+
+// dst = a*x + y, all three contiguous f32 of one shape
+static __global__ void gk_cu_k_saxpy(const float * __restrict__ x, const float * __restrict__ y,
+                                     float * __restrict__ d, float a, int64_t n) {
+    GK_CU_FLAT_LOOP(n) {
+        d[k] = a * x[k] + y[k];
+    }
+}
+
+// One element of a top_k_rows result: the cell itself in a list, or whether
+// the row may see it in a mask.
+static __device__ __forceinline__ void gk_cu_top_k_rows_store(const gk_tview_mut & d,
+                                                              int64_t i1, int64_t i2, int64_t i3,
+                                                              int64_t e, int32_t c, bool keep) {
+    char * row = gk_cu_row(d, i1, i2, i3);
+    switch (d.type) {
+        case GKT_I32: ((int32_t *)  row)[e] = c; break;
+        case GKT_F16: ((uint16_t *) row)[e] = keep ? (uint16_t) 0 : (uint16_t) 0xFC00u; break;
+        default:      ((float *)    row)[e] = keep ? 0.0f : -INFINITY; break;
+    }
+}
+
+struct gk_cu_tkr {
+    gk_tview top_k;
+    gk_tview score;
+    gk_tview blocks;
+    gk_tview extra;
+    bool     has_score;
+    bool     has_blocks;
+    bool     has_extra;
+    int64_t  n_kv;
+    int64_t  n_group;
+    int64_t  n_pick;
+    int64_t  n_blk;
+    int64_t  n_extra;
+    int64_t  n_res;
+};
+
+// Whether a pick is one the row really made: in range, and - when there is a
+// score - not a -inf (or NaN) that top_k had to return for want of candidates.
+static __device__ __forceinline__ bool gk_cu_tkr_live(const gk_cu_tkr & a, int32_t p,
+                                                      int64_t i1, int64_t i2, int64_t i3) {
+    if (p < 0 || p >= a.n_pick) {
+        return false;
+    }
+    return !a.has_score || gk_cu_f32_at(a.score, p, i1, i2, i3) > -INFINITY;
+}
+
+// The ungrouped list: the row's picks in ascending order, each expanded through
+// `blocks`, dead ones as -1 in place. One thread per pick: it finds its own
+// rank among the row's picks by counting - a row has a few hundred at most -
+// which is the sort, done without a place to sort in. Equal picks are told
+// apart by position, so every rank is taken exactly once.
+static __global__ void gk_cu_k_top_k_rows_picks(gk_cu_tkr a, gk_tview_mut d, int64_t n) {
+    const int64_t n_top = a.top_k.ne[0];
+
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t ir = k / n_top;
+        const int64_t kk = k % n_top;
+
+        int64_t i1, i2, i3;
+        gk_cu_unrow(ir, d.ne, &i1, &i2, &i3);
+
+        const int32_t p = gk_cu_i32_at(a.top_k, kk, i1, i2, i3);
+
+        int64_t rank = 0;
+        for (int64_t m = 0; m < n_top; ++m) {
+            const int32_t pm = gk_cu_i32_at(a.top_k, m, i1, i2, i3);
+            rank += (pm < p || (pm == p && m < kk)) ? 1 : 0;
+        }
+
+        const bool live = gk_cu_tkr_live(a, p, i1, i2, i3);
+
+        for (int64_t b = 0; b < a.n_blk; ++b) {
+            const int64_t e = rank * a.n_blk + b;
+            if (e >= a.n_res) {
+                break;
+            }
+            int32_t c = -1;
+            if (live) {
+                c = a.has_blocks ? gk_cu_i32_at(a.blocks, b, p, 0, 0) : p;
+            }
+            if (c < 0 || c >= a.n_kv) {
+                c = -1;
+            }
+            gk_cu_top_k_rows_store(d, i1, i2, i3, e, c, c >= 0);
+        }
+    }
+}
+
+// What follows the picks: the row's extra cells, then padding.
+static __global__ void gk_cu_k_top_k_rows_tail(gk_cu_tkr a, gk_tview_mut d, int64_t n) {
+    const int64_t e0     = a.top_k.ne[0] * a.n_blk;
+    const int64_t n_tail = a.n_res - e0;
+
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t ir = k / n_tail;
+        const int64_t e  = e0 + k % n_tail;
+
+        int64_t i1, i2, i3;
+        gk_cu_unrow(ir, d.ne, &i1, &i2, &i3);
+
+        int32_t c = -1;
+        if (e - e0 < a.n_extra) {
+            c = gk_cu_i32_at(a.extra, e - e0, i1, i2, i3);
+        }
+        if (c < 0 || c >= a.n_kv) {
+            c = -1;
+        }
+        gk_cu_top_k_rows_store(d, i1, i2, i3, e, c, c >= 0);
+    }
+}
+
+// The grouped form: one list per group of n_group rows, holding every pick
+// that is live in any row of the group - in pick order, each once - then each
+// row's extra cells. Four passes over a scratch word per (group, pick):
+//
+//   mark    bit j of the word: the pick is live in row j of the group
+//   count   a pick's place in the list is the number of marked picks before
+//           it; a serial walk per group, which is what a prefix count is
+//   picks   one thread per (group, pick, member): the cell, and in a mask each
+//           row's view of it
+//   tail    the extra cells and the padding, which start where the picks end
+//
+// `rows_of` is [n_groups, n_pick] and `pos` is [n_groups, n_pick + 1], the
+// last word of a group being how many picks it marked.
+static __device__ __forceinline__ void gk_cu_tkr_group(int64_t ig, const gk_cu_tkr & a,
+                                                       int64_t * g, int64_t * i2, int64_t * i3) {
+    const int64_t ne1    = a.top_k.ne[1];
+    const int64_t ne2    = a.top_k.ne[2];
+    const int64_t n_grp1 = (ne1 + a.n_group - 1) / a.n_group;
+
+    *g  = ig % n_grp1;
+    *i2 = (ig / n_grp1) % ne2;
+    *i3 = ig / (n_grp1 * ne2);
+}
+
+static __device__ __forceinline__ void gk_cu_tkr_emit(const gk_cu_tkr & a, const gk_tview_mut & d,
+                                                      int64_t g, int64_t i2, int64_t i3,
+                                                      int64_t e, int32_t c, uint32_t rows) {
+    if (c < 0 || c >= a.n_kv) {
+        c = -1;
+    }
+    // the list stores a cell once, the mask stores each row's view of it
+    if (d.type == GKT_I32) {
+        gk_cu_top_k_rows_store(d, g, i2, i3, e, c, false);
+    } else {
+        for (int64_t j = 0; j < a.n_group; ++j) {
+            gk_cu_top_k_rows_store(d, g * a.n_group + j, i2, i3, e, c,
+                                   c >= 0 && ((rows >> j) & 1u) != 0);
+        }
+    }
+}
+
+static __global__ void gk_cu_k_zero_u32(uint32_t * p, int64_t n) {
+    GK_CU_FLAT_LOOP(n) {
+        p[k] = 0u;
+    }
+}
+
+static __global__ void gk_cu_k_tkr_mark(gk_cu_tkr a, uint32_t * rows_of, int64_t n) {
+    const int64_t n_top = a.top_k.ne[0];
+    const int64_t ne1   = a.top_k.ne[1];
+
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t kk = k % n_top;
+        const int64_t j  = (k / n_top) % a.n_group;
+        const int64_t ig = k / (n_top * a.n_group);
+
+        int64_t g, i2, i3;
+        gk_cu_tkr_group(ig, a, &g, &i2, &i3);
+
+        const int64_t i1 = g * a.n_group + j;
+        if (i1 >= ne1) {
+            continue; // a row past the end, completing the last group
+        }
+
+        const int32_t p = gk_cu_i32_at(a.top_k, kk, i1, i2, i3);
+        if (!gk_cu_tkr_live(a, p, i1, i2, i3)) {
+            continue;
+        }
+
+        atomicOr(rows_of + ig * a.n_pick + p, 1u << j);
+    }
+}
+
+static __global__ void gk_cu_k_tkr_count(const uint32_t * rows_of, int32_t * pos,
+                                         int64_t n_pick, int64_t n_groups) {
+    GK_CU_FLAT_LOOP(n_groups) {
+        const uint32_t * r = rows_of + k * n_pick;
+        int32_t *        o = pos + k * (n_pick + 1);
+
+        int32_t cnt = 0;
+        for (int64_t p = 0; p < n_pick; ++p) {
+            o[p] = r[p] != 0u ? cnt++ : -1;
+        }
+        o[n_pick] = cnt;
+    }
+}
+
+static __global__ void gk_cu_k_tkr_group_picks(gk_cu_tkr a, const uint32_t * rows_of,
+                                               const int32_t * pos, gk_tview_mut d, int64_t n) {
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t b  = k % a.n_blk;
+        const int64_t p  = (k / a.n_blk) % a.n_pick;
+        const int64_t ig = k / (a.n_blk * a.n_pick);
+
+        const uint32_t rows = rows_of[ig * a.n_pick + p];
+        if (rows == 0u) {
+            continue;
+        }
+
+        const int64_t e = (int64_t) pos[ig * (a.n_pick + 1) + p] * a.n_blk + b;
+        if (e >= a.n_res) {
+            continue;
+        }
+
+        int64_t g, i2, i3;
+        gk_cu_tkr_group(ig, a, &g, &i2, &i3);
+
+        gk_cu_tkr_emit(a, d, g, i2, i3, e,
+                       a.has_blocks ? gk_cu_i32_at(a.blocks, b, p, 0, 0) : (int32_t) p, rows);
+    }
+}
+
+static __global__ void gk_cu_k_tkr_group_tail(gk_cu_tkr a, const int32_t * pos,
+                                              gk_tview_mut d, int64_t n) {
+    const int64_t ne1 = a.top_k.ne[1];
+
+    GK_CU_FLAT_LOOP(n) {
+        const int64_t e  = k % a.n_res;
+        const int64_t ig = k / a.n_res;
+
+        const int64_t e0 = (int64_t) pos[ig * (a.n_pick + 1) + a.n_pick] * a.n_blk;
+        if (e < e0) {
+            continue; // a pick's place
+        }
+
+        int64_t g, i2, i3;
+        gk_cu_tkr_group(ig, a, &g, &i2, &i3);
+
+        const int64_t idx = e - e0;
+        if (idx < a.n_group * a.n_extra) {
+            const int64_t j  = idx / a.n_extra;
+            const int64_t i  = idx % a.n_extra;
+            const int64_t i1 = g * a.n_group + j;
+
+            gk_cu_tkr_emit(a, d, g, i2, i3, e,
+                           i1 < ne1 ? gk_cu_i32_at(a.extra, i, i1, i2, i3) : -1,
+                           1u << j);
+        } else {
+            gk_cu_tkr_emit(a, d, g, i2, i3, e, -1, 0u);
+        }
+    }
+}
+
+// The names this backend has kernels for. A custom node with no function is
+// asked about one at a time, by name, which is the whole reason supports_op
+// has to look.
+enum gk_cu_internal_op {
+    GK_CU_INTERNAL_NONE = 0,
+    GK_CU_INTERNAL_SAXPY,
+    GK_CU_INTERNAL_TOP_K_ROWS,
+};
+
+static enum gk_cu_internal_op gk_cu_internal_op_find(const struct gk_tensor * op) {
+    struct gk_custom_params p;
+    memcpy(&p, op->op_params, sizeof(p));
+
+    if ((int) op->op != GK_OP_CUSTOM || p.fun != NULL || p.userdata == NULL) {
+        return GK_CU_INTERNAL_NONE;
+    }
+
+    const char * id = (const char *) p.userdata;
+    if (strcmp(id, "ggml_internal_saxpy") == 0) {
+        return GK_CU_INTERNAL_SAXPY;
+    }
+    if (strcmp(id, "ggml_internal_top_k_rows") == 0) {
+        return GK_CU_INTERNAL_TOP_K_ROWS;
+    }
+    return GK_CU_INTERNAL_NONE;
 }
 
 // --------------------------------------------------------------------------
@@ -3636,6 +4399,7 @@ static __global__ void gk_cu_k_ssm_scan(const char * s_in, const char * x, const
 static_assert((int) GK_TYPE_F32  == GKT_F32,  "type enum drifted: F32");
 static_assert((int) GK_TYPE_F16  == GKT_F16,  "type enum drifted: F16");
 static_assert((int) GK_TYPE_BF16 == GKT_BF16, "type enum drifted: BF16");
+static_assert((int) GK_TYPE_F8_E4M3 == GKT_F8_E4M3, "type enum drifted: F8_E4M3");
 static_assert((int) GK_TYPE_Q4_0 == GKT_Q4_0, "type enum drifted: Q4_0");
 static_assert((int) GK_TYPE_Q4_1 == GKT_Q4_1, "type enum drifted: Q4_1");
 static_assert((int) GK_TYPE_Q5_0 == GKT_Q5_0, "type enum drifted: Q5_0");
@@ -3717,11 +4481,125 @@ static bool gk_cuda_op_denied(enum gk_op op) {
     return strstr(deny, key) != NULL;
 }
 
+// The ops whose listed CPU-only forms (gk_op_is_cpu_only_variant) this backend
+// now has kernels for. For these it does not ask that function at all, and
+// gk_cuda_cannot_do below is the whole answer.
+static bool gk_cuda_answers_variants(enum gk_op op) {
+    switch ((int) op) {
+        case GK_OP_ROPE: case GK_OP_ROPE_BACK:   // offset, unrounded bounds
+        case GK_OP_GLU:                          // swiglu_clamp
+        case GK_OP_MUL_ID:
+        case GK_OP_TOP_K_MASK:
+        case GK_OP_FLASH_ATTN_EXT:               // key rows through an index, indexed bias
+        case GK_OP_GATED_DELTA_NET:              // the replay
+        case GK_OP_SSM_SCAN:                     // K snapshots
+        case GK_OP_DSV4_HC_PRE: case GK_OP_DSV4_HC_POST: case GK_OP_DSV4_HC_COMB:
+        case GK_OP_CUSTOM:                       // the internal ops, by name
+            return true;
+        default:
+            return false;
+    }
+}
+
+// The ops that may have an f8_e4m3 destination: a cast or a copy into one, and
+// a row written into a cache of that type. Both kernels write through
+// gk_cu_set, which is where the encoder is. No other op produces the type in
+// any graph, and each would have to be looked at before it was allowed to.
+static bool gk_cu_writes_f8(const struct gk_tensor * op) {
+    switch ((int) op->op) {
+        case GK_OP_CPY: case GK_OP_DUP: case GK_OP_CONT: case GK_OP_SET_ROWS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// The forms of those ops CUDA still cannot do. The rest of what each op needs
+// - operand types, strides - is checked where it always was, in the body of
+// gk_cuda_supports_op.
+static bool gk_cuda_cannot_do(const struct gk_tensor * op) {
+    // f8_e4m3 is read here - a weight, an embedding table, the source of a
+    // cast - like any other weight type, and what each op makes of an operand
+    // of it is decided in the body of gk_cuda_supports_op. None of the ops
+    // this function answers for writes one (see gk_cu_writes_f8 for those
+    // that do).
+    if (op->type == GK_TYPE_F8_E4M3) {
+        return true;
+    }
+
+    switch ((int) op->op) {
+        case GK_OP_GLU:
+            // every activation the kernel has an arm for, and no other: an
+            // enumerator added later is declined until it has one
+            switch ((int) gk_get_glu_op(op)) {
+                case GK_GLU_OP_REGLU: case GK_GLU_OP_GEGLU: case GK_GLU_OP_SWIGLU:
+                case GK_GLU_OP_SWIGLU_OAI: case GK_GLU_OP_GEGLU_ERF:
+                case GK_GLU_OP_GEGLU_QUICK: case GK_GLU_OP_SITU:
+                case GK_GLU_OP_SWIGLU_CLAMP:
+                    return false;
+                default:
+                    return true;
+            }
+
+        case GK_OP_CUSTOM:
+            // a caller's function runs on the host; an internal op runs here
+            // only if this backend knows its name
+            return gk_cu_internal_op_find(op) == GK_CU_INTERNAL_NONE;
+
+        default:
+            return false;
+    }
+}
+
+// GK_CUDA_NO_VARIANTS=1 answers supports_op the way this backend did before it
+// had kernels for those forms: every one of them is declined and runs on the
+// CPU. It is the other half of GK_CUDA_DENY_OPS - that one sends a whole op
+// away, this one only the forms that used to be CPU-only - and is what tells
+// "a new kernel is wrong" from "it was wrong before" in one run.
+static bool gk_cuda_variants_off(void) {
+    static int off = -1;
+    if (off < 0) {
+        const char * e = getenv("GK_CUDA_NO_VARIANTS");
+        off = e != NULL && e[0] != 0 && e[0] != '0';
+    }
+    return off != 0;
+}
+
+static bool gk_cu_is_f32_rows(const struct gk_tensor * t) {
+    return t != NULL && t->type == GKT_F32 && t->nb[0] == sizeof(float);
+}
+
 bool gk_cuda_supports_op(const struct gk_tensor * op) {
     const struct gk_tensor * s0 = op->src[0];
     const struct gk_tensor * s1 = op->src[1];
 
     if (gk_cuda_op_denied((enum gk_op) op->op)) {
+        return false;
+    }
+
+    // Forms of the ops below that a device kernel may not look for - see the
+    // function. This backend has grown kernels for some of them, and for those
+    // ops it answers for itself, in gk_cuda_cannot_do; every other op is still
+    // asked about there, so a form added to that list later is declined here
+    // until a kernel says otherwise.
+    if (gk_cuda_variants_off()) {
+        if (gk_op_is_cpu_only_variant(op)) {
+            return false;
+        }
+        switch ((int) op->op) {
+            case GK_OP_ROPE_BACK:
+            case GK_OP_LIGHTNING_INDEXER:
+            case GK_OP_DSV4_HC_PRE: case GK_OP_DSV4_HC_POST: case GK_OP_DSV4_HC_COMB:
+                return false;
+            default:
+                break;
+        }
+    } else if (gk_cuda_answers_variants((enum gk_op) op->op)) {
+        if (gk_cuda_cannot_do(op)) {
+            return false;
+        }
+    } else if (gk_op_is_cpu_only_form(op) ||
+               (op->type == GK_TYPE_F8_E4M3 && !gk_cu_writes_f8(op))) {
         return false;
     }
 
@@ -3744,6 +4622,86 @@ bool gk_cuda_supports_op(const struct gk_tensor * op) {
             // float destination
             return op->type == GKT_I32 && gk_cu_readable(s0);
 
+        case GK_OP_MUL_ID:
+            // the factors are read as f32 and the ids as i32, which is all the
+            // builder makes; the rest is the elementwise rule below
+            if (s1 == NULL || s1->type != GKT_F32 ||
+                op->src[2] == NULL || op->src[2]->type != GKT_I32) {
+                return false;
+            }
+            break;
+
+        case GK_OP_TOP_K_MASK: {
+            // Bit copies of the mask's own type, addressed flat within a row.
+            const struct gk_tensor * tk = op->src[1];
+            if ((op->type != GKT_F16 && op->type != GKT_F32) || s0 == NULL ||
+                s0->type != op->type ||
+                op->nb[0] != (size_t) gk_cu_type_size((int) op->type) ||
+                s0->nb[0] != op->nb[0] ||
+                tk == NULL || tk->type != GKT_I32) {
+                return false;
+            }
+            if (op->src[2] != NULL && op->src[2]->type != GKT_F32) { return false; }
+            if (op->src[3] != NULL && op->src[3]->type != GKT_I32) { return false; }
+            if (op->src[4] != NULL && op->src[4]->type != GKT_I32) { return false; }
+            return true;
+        }
+
+        case GK_OP_LIGHTNING_INDEXER:
+            return op->type == GKT_F32 && s0 != NULL && s0->type == GKT_F32 &&
+                   s1 != NULL && gk_cu_is_float_type((int) s1->type) &&
+                   op->src[2] != NULL && op->src[2]->type == GKT_F32 &&
+                   op->src[3] != NULL && op->src[3]->type == GKT_F16;
+
+        case GK_OP_DSV4_HC_PRE:
+            return op->type == GKT_F32 && s0 != NULL && s0->type == GKT_F32 &&
+                   s1 != NULL && s1->type == GKT_F32;
+
+        case GK_OP_DSV4_HC_POST:
+            return op->type == GKT_F32 && s0 != NULL && s0->type == GKT_F32 &&
+                   s1 != NULL && s1->type == GKT_F32 &&
+                   op->src[2] != NULL && op->src[2]->type == GKT_F32 &&
+                   (op->src[3] == NULL || op->src[3]->type == GKT_F32);
+
+        case GK_OP_DSV4_HC_COMB:
+            // the kernel is written for four streams, like the CPU's
+            return op->type == GKT_F32 && s0 != NULL && s0->type == GKT_F32 &&
+                   s0->ne[0] == (2 + GK_CU_DSV4_HC) * GK_CU_DSV4_HC &&
+                   s1 != NULL && s1->type == GKT_F32 && s1->ne[0] >= 3 &&
+                   op->src[2] != NULL && op->src[2]->type == GKT_F32 &&
+                   op->src[2]->ne[0] == s0->ne[0] &&
+                   gk_get_op_params_i32(op, 1) > 0;
+
+        case GK_OP_CUSTOM:
+            switch (gk_cu_internal_op_find(op)) {
+                case GK_CU_INTERNAL_SAXPY:
+                    // flat f32, which is what the CPU kernel asserts
+                    return op->type == GKT_F32 && s0 != NULL && s1 != NULL &&
+                           s0->type == GKT_F32 && s1->type == GKT_F32 &&
+                           gk_are_same_shape(s0, op) && gk_are_same_shape(s1, op) &&
+                           gk_is_contiguous(s0) && gk_is_contiguous(s1) &&
+                           gk_is_contiguous(op);
+
+                case GK_CU_INTERNAL_TOP_K_ROWS: {
+                    const int n_group = gk_get_op_params_i32(op, GK_INTERNAL_OP_PARAMS + 1);
+                    if (op->type != GKT_I32 && op->type != GKT_F16 && op->type != GKT_F32) {
+                        return false;
+                    }
+                    if (op->nb[0] != (size_t) gk_cu_type_size((int) op->type) ||
+                        s0 == NULL || s0->type != GKT_I32 || n_group > 32 ||
+                        gk_get_op_params_i32(op, GK_INTERNAL_OP_PARAMS + 0) <= 0) {
+                        return false;
+                    }
+                    if (s1 != NULL && s1->type != GKT_F32) { return false; }
+                    if (op->src[2] != NULL && op->src[2]->type != GKT_I32) { return false; }
+                    if (op->src[3] != NULL && op->src[3]->type != GKT_I32) { return false; }
+                    return true;
+                }
+
+                default:
+                    return false;
+            }
+
         case GK_OP_ADD: case GK_OP_SUB: case GK_OP_MUL: case GK_OP_DIV:
         case GK_OP_ADD_ID:
         case GK_OP_SQR: case GK_OP_SQRT: case GK_OP_LOG: case GK_OP_SIN: case GK_OP_COS:
@@ -3753,7 +4711,8 @@ bool gk_cuda_supports_op(const struct gk_tensor * op) {
         case GK_OP_DUP: case GK_OP_CPY: case GK_OP_CONT:
         case GK_OP_GET_ROWS: case GK_OP_REPEAT: case GK_OP_CONCAT:
         case GK_OP_SOFT_MAX: case GK_OP_DIAG_MASK_INF: case GK_OP_DIAG_MASK_ZERO:
-        case GK_OP_ROPE: case GK_OP_SUM_ROWS: case GK_OP_MEAN: case GK_OP_SUM:
+        case GK_OP_ROPE: case GK_OP_ROPE_BACK:
+        case GK_OP_SUM_ROWS: case GK_OP_MEAN: case GK_OP_SUM:
         case GK_OP_PAD: case GK_OP_TIMESTEP_EMBEDDING: case GK_OP_ARANGE:
         case GK_OP_FLASH_ATTN_EXT: case GK_OP_IM2COL: case GK_OP_UPSCALE:
         case GK_OP_SET_ROWS:
@@ -3785,7 +4744,8 @@ bool gk_cuda_supports_op(const struct gk_tensor * op) {
     // Destination types: everything above writes through gk_cu_set, except
     // set_rows (whose destination is the cache's own type) and im2col.
     if ((int) op->op == GK_OP_SET_ROWS) {
-        return gk_cu_is_float_type((int) op->type) &&
+        // the node is a view of the cache, src[0] the rows going into it
+        return (gk_cu_is_float_type((int) op->type) || op->type == GKT_F8_E4M3) &&
                s0 != NULL && gk_cu_is_float_type((int) s0->type);
     }
     if ((int) op->op == GK_OP_IM2COL) {
@@ -3797,6 +4757,33 @@ bool gk_cuda_supports_op(const struct gk_tensor * op) {
         // are bounded because the query row and the value accumulator live in
         // shared memory - a wider head falls back to the CPU rather than
         // being quietly truncated.
+        //
+        // The sparse forms read their lists flat: the row list and the bucket
+        // index as packed i32, the bias as packed f32, and both need the f16
+        // mask the builder insists on. A bias with no bucket index - dense -
+        // has no kernel anywhere, the CPU included.
+        const struct gk_tensor * mask      = op->src[3];
+        const struct gk_tensor * kv_rows   = op->src[5];
+        const struct gk_tensor * bias      = op->src[6];
+        const struct gk_tensor * bias_idxs = op->src[7];
+
+        if (kv_rows != NULL &&
+            (kv_rows->type != GKT_I32 || !gk_is_contiguous(kv_rows) || mask == NULL ||
+             op->src[1]->ne[3] != 1 || op->src[2]->ne[3] != 1)) {
+            return false;
+        }
+        if ((bias != NULL) != (bias_idxs != NULL)) {
+            return false;
+        }
+        if (bias != NULL &&
+            (bias->type != GKT_F32 || !gk_is_contiguous(bias) || mask == NULL ||
+             bias_idxs->type != GKT_I32 || !gk_is_contiguous(bias_idxs))) {
+            return false;
+        }
+        if ((kv_rows != NULL || bias != NULL) && mask->type != GKT_F16) {
+            return false;
+        }
+
         return op->type == GKT_F32 && s0->type == GKT_F32 &&
                gk_cu_type_supported((int) op->src[1]->type) &&
                gk_cu_type_supported((int) op->src[2]->type) &&
@@ -3873,6 +4860,17 @@ bool gk_cuda_supports_op(const struct gk_tensor * op) {
             s->nb[2] != (size_t) (s->ne[0] * s->ne[1]) * sizeof(float)) {
             return false;
         }
+        // The replay's rows are walked like the token rows: packed floats, any
+        // stride above them. Its counts are a flat i32 per sequence.
+        if (op->src[6] != NULL) {
+            const struct gk_tensor * n_rep = op->src[9];
+            if (!gk_cu_is_f32_rows(op->src[6]) || !gk_cu_is_f32_rows(op->src[7]) ||
+                !gk_cu_is_f32_rows(op->src[8]) ||
+                n_rep == NULL || n_rep->type != GKT_I32 || !gk_is_contiguous(n_rep) ||
+                gk_get_op_params_i32(op, 0) != 1) {
+                return false;
+            }
+        }
         return op->type == GKT_F32;
     }
     if ((int) op->op == GK_OP_RWKV_WKV6 || (int) op->op == GK_OP_RWKV_WKV7) {
@@ -3919,8 +4917,13 @@ bool gk_cuda_supports_op(const struct gk_tensor * op) {
            (int) op->op == GK_OP_CONT) &&
           (s0->type == GKT_F32 || s0->type == GKT_I32)));
 
+    // a cast or a copy into f8_e4m3, from a float type or from itself
+    const bool f8_dst_ok = op->type == GKT_F8_E4M3 && s0 != NULL &&
+        ((int) op->op == GK_OP_CPY || (int) op->op == GK_OP_DUP || (int) op->op == GK_OP_CONT) &&
+        (gk_cu_is_float_type((int) s0->type) || s0->type == GKT_F8_E4M3);
+
     if (!gk_cu_is_float_type((int) op->type) && (int) op->op != GK_OP_ARANGE &&
-        !i32_dst_ok) {
+        !i32_dst_ok && !f8_dst_ok) {
         return false;
     }
 
@@ -4304,6 +5307,12 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                 gk_cu_view_mut(node), ne);
             return true;
 
+        case GK_OP_MUL_ID:
+            gk_cu_k_mul_id<<<nb, GK_CUDA_BLOCK, 0, stream>>>(
+                gk_cu_view(src0), gk_cu_view(src1), gk_cu_view(src2),
+                gk_cu_view_mut(node), ne);
+            return true;
+
         case GK_OP_SOFT_MAX: {
             const int64_t rows = node->ne[1] * node->ne[2] * node->ne[3];
 
@@ -4328,7 +5337,8 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                 op == GK_OP_DIAG_MASK_INF ? -INFINITY : 0.0f, ne);
             return true;
 
-        case GK_OP_ROPE: {
+        case GK_OP_ROPE:
+        case GK_OP_ROPE_BACK: {
             gk_cu_rope_params p;
             p.n_dims      = gk_get_op_params_i32(node, 1);
             p.mode        = gk_get_op_params_i32(node, 2);
@@ -4341,9 +5351,13 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                 p.sections[i] = gk_get_op_params_i32(node, 11 + i);
             }
 
-            gk_rope_corr_dims(p.n_dims, gk_get_op_params_i32(node, 4), p.freq_base,
-                              gk_get_op_params_f32(node, 9), gk_get_op_params_f32(node, 10),
-                              p.corr_dims);
+            // slot 3 is stored inverted: zero is the default, the bounds rounded
+            gk_rope_corr_dims_ext(p.n_dims, gk_get_op_params_i32(node, 4), p.freq_base,
+                                  gk_get_op_params_f32(node, 9), gk_get_op_params_f32(node, 10),
+                                  gk_get_op_params_i32(node, 3) == 0, p.corr_dims);
+
+            p.n_offs   = gk_get_op_params_i32(node, 15);
+            p.sin_sign = op == GK_OP_ROPE_BACK ? -1.0f : 1.0f;
 
             p.theta_scale = powf(p.freq_base, -2.0f / (float) p.n_dims);
             p.neox   = (p.mode & GK_ROPE_TYPE_NEOX) != 0;
@@ -4364,7 +5378,7 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                 const int64_t rest = rows * (node->ne[0] - p.n_dims);
                 gk_cu_k_rope_passthrough<<<gk_cu_blocks(rest, GK_CUDA_BLOCK),
                                            GK_CUDA_BLOCK, 0, stream>>>(
-                    gk_cu_view(src0), gk_cu_view_mut(node), p.n_dims, rest);
+                    gk_cu_view(src0), gk_cu_view_mut(node), p.n_offs, p.n_dims, rest);
             }
             return true;
         }
@@ -4397,6 +5411,17 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
             }
 
             const int grid = gk_cu_blocks(rows, 1);
+
+            // top_k breaks ties the way the CPU pass does, which no network
+            // does: the shared selection, a thread a row. The destination row
+            // is its heap, so it has to be packed i32 - anything else takes
+            // the network below and its own order among equals.
+            if (op == GK_OP_TOP_K && node->nb[0] == (int64_t) sizeof(int32_t) && k_out <= n) {
+                const int tk_block = 64;
+                gk_cu_k_top_k_exact<<<(unsigned) ((rows + tk_block - 1) / tk_block), tk_block, 0, stream>>>(
+                    gk_cu_view(src0), gk_cu_view_mut(node), n, k_out, rows);
+                return true;
+            }
 
             if (n_pad <= GK_CU_SORT_MAX_PAD) {
                 // Enough threads for half the network's slots - each pair is
@@ -4729,6 +5754,27 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
             const int64_t rk3 = v->ne[3] / src1->ne[3];
             const float scale = 1.0f / sqrtf((float) S);
 
+            // the replay, when the node carries one
+            gk_cu_gdn_replay rp;
+            memset(&rp, 0, sizeof(rp));
+            if (node->src[6] != NULL) {
+                const struct gk_tensor * pend_k  = node->src[6];
+                const struct gk_tensor * pend_v  = node->src[7];
+                const struct gk_tensor * pend_gb = node->src[8];
+
+                rp.pk    = (const char *) pend_k->data;
+                rp.pv    = (const char *) pend_v->data;
+                rp.pgb   = (const char *) pend_gb->data;
+                rp.n_rep = (const int32_t *) node->src[9]->data;
+                for (int i = 0; i < 4; ++i) {
+                    rp.pk_nb[i]  = (int64_t) pend_k->nb[i];
+                    rp.pv_nb[i]  = (int64_t) pend_v->nb[i];
+                    rp.pgb_nb[i] = (int64_t) pend_gb->nb[i];
+                }
+                rp.n_pend = gk_get_op_params_i32(node, 1);
+                rp.keep   = gk_get_op_params_i32(node, 2) != 0;
+            }
+
             // published head widths take the register-resident form; anything
             // else falls through to the generic kernel
             switch (S) {
@@ -4738,7 +5784,7 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                         gk_cu_view(g), gk_cu_view(node->src[4]),
                         (const float *) s_in->data, (int64_t) (s_in->nb[3] / sizeof(float)),
                         (float *) node->data, (float *) node->data + attn_elems,
-                        n_tokens, snap_elems, K, rq3, rk3, scale);
+                        n_tokens, snap_elems, K, rq3, rk3, scale, rp);
                     return true;
                 case 32:
                     gk_cu_gdn_col_launch<32>(kda, H, n_seqs, stream,
@@ -4746,7 +5792,7 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                         gk_cu_view(g), gk_cu_view(node->src[4]),
                         (const float *) s_in->data, (int64_t) (s_in->nb[3] / sizeof(float)),
                         (float *) node->data, (float *) node->data + attn_elems,
-                        n_tokens, snap_elems, K, rq3, rk3, scale);
+                        n_tokens, snap_elems, K, rq3, rk3, scale, rp);
                     return true;
                 case 64:
                     gk_cu_gdn_col_launch<64>(kda, H, n_seqs, stream,
@@ -4754,7 +5800,7 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                         gk_cu_view(g), gk_cu_view(node->src[4]),
                         (const float *) s_in->data, (int64_t) (s_in->nb[3] / sizeof(float)),
                         (float *) node->data, (float *) node->data + attn_elems,
-                        n_tokens, snap_elems, K, rq3, rk3, scale);
+                        n_tokens, snap_elems, K, rq3, rk3, scale, rp);
                     return true;
                 case 128:
                     gk_cu_gdn_col_launch<128>(kda, H, n_seqs, stream,
@@ -4762,7 +5808,7 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                         gk_cu_view(g), gk_cu_view(node->src[4]),
                         (const float *) s_in->data, (int64_t) (s_in->nb[3] / sizeof(float)),
                         (float *) node->data, (float *) node->data + attn_elems,
-                        n_tokens, snap_elems, K, rq3, rk3, scale);
+                        n_tokens, snap_elems, K, rq3, rk3, scale, rp);
                     return true;
                 default:
                     break;
@@ -4773,6 +5819,16 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
             grid.y = (unsigned) n_seqs;
             grid.z = 1;
 
+            // the kept state leaves slot 0 unavailable as the working copy
+            float * side = NULL;
+            if (rp.keep) {
+                side = (float *) gk_cu_scratch_get(
+                    scratch, (size_t) snap_elems * sizeof(float), stream);
+                if (side == NULL) {
+                    return false;
+                }
+            }
+
             gk_cu_k_gated_delta_net<<<grid, GK_CU_RECURRENT_BLOCK,
                                       kda ? (size_t) S * sizeof(float) : 0, stream>>>(
                 gk_cu_view(src0), gk_cu_view(src1), gk_cu_view(v),
@@ -4780,7 +5836,7 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                 (const float *) s_in->data, (int64_t) (s_in->nb[3] / sizeof(float)),
                 (float *) node->data, (float *) node->data + attn_elems,
                 S, H, n_tokens, snap_elems, K,
-                rq3, rk3, kda, scale);
+                rq3, rk3, kda, scale, rp, side);
             return true;
         }
 
@@ -4830,7 +5886,169 @@ bool gk_cuda_compute_op(gkStream_t stream, struct gk_cuda_scratch * scratch,
                 (int64_t) dt->nb[1], (int64_t) dt->nb[2],
                 (int64_t) B->nb[2], (int64_t) B->nb[3],
                 gk_cu_nelements(src1) * (int64_t) sizeof(float),
-                A->ne[0] == 1, threads);
+                A->ne[0] == 1,
+                gk_get_op_params_i32(node, 0) > 1 ? (int64_t) gk_get_op_params_i32(node, 0) : 1,
+                ns, threads);
+            return true;
+        }
+
+        case GK_OP_LIGHTNING_INDEXER: {
+            const int64_t n = node->ne[0] * node->ne[1] * node->ne[3];
+            gk_cu_k_lightning_indexer<<<gk_cu_blocks(n, GK_CUDA_BLOCK), GK_CUDA_BLOCK, 0, stream>>>(
+                gk_cu_view(src0), gk_cu_view(src1), gk_cu_view(node->src[2]), gk_cu_view(node->src[3]),
+                gk_cu_view_mut(node), n);
+            return true;
+        }
+
+        case GK_OP_DSV4_HC_PRE: {
+            const int64_t n = src0->ne[0] * src0->ne[2];
+            gk_cu_k_dsv4_hc_pre<<<gk_cu_blocks(n, GK_CUDA_BLOCK), GK_CUDA_BLOCK, 0, stream>>>(
+                gk_cu_view(src0), gk_cu_view(src1), gk_cu_view_mut(node),
+                gk_get_op_params_f32(node, 0), gk_get_op_params_i32(node, 1) != 0, n);
+            return true;
+        }
+
+        case GK_OP_DSV4_HC_POST: {
+            const struct gk_tensor * comb = node->src[3];
+            gk_cu_k_dsv4_hc_post<<<nb, GK_CUDA_BLOCK, 0, stream>>>(
+                gk_cu_view(src0), gk_cu_view(src1), gk_cu_view(src2),
+                comb ? gk_cu_view(comb) : gk_cu_view(src2), comb != NULL,
+                gk_cu_view_mut(node), ne);
+            return true;
+        }
+
+        case GK_OP_DSV4_HC_COMB: {
+            const int64_t n = src0->ne[1];
+            gk_cu_k_dsv4_hc_comb<<<gk_cu_blocks(n, GK_CUDA_BLOCK), GK_CUDA_BLOCK, 0, stream>>>(
+                gk_cu_view(src0), gk_cu_view(src1), gk_cu_view(src2), gk_cu_view_mut(node),
+                gk_get_op_params_f32(node, 0), gk_get_op_params_i32(node, 1), n);
+            return true;
+        }
+
+        case GK_OP_TOP_K_MASK: {
+            const struct gk_tensor * score  = node->src[2];
+            const struct gk_tensor * blocks = node->src[3];
+            const struct gk_tensor * extra  = node->src[4];
+
+            gk_cu_k_fill_neg_inf<<<nb, GK_CUDA_BLOCK, 0, stream>>>(gk_cu_view_mut(node), ne);
+
+            const int64_t n_kv   = src0->ne[0];
+            const int64_t n_blk  = blocks != NULL ? blocks->ne[0] : 1;
+            const int64_t n_pick = blocks != NULL ? blocks->ne[1]
+                                 : score != NULL ? score->ne[0] : n_kv;
+            const int64_t n_slot = src1->ne[0] * n_blk + (extra != NULL ? extra->ne[0] : 0);
+            const int64_t n      = node->ne[1] * node->ne[2] * node->ne[3] * n_slot;
+
+            // no picks and no extra cells: everything stays masked
+            if (n > 0) {
+                gk_cu_k_top_k_mask_keep<<<gk_cu_blocks(n, GK_CUDA_BLOCK),
+                                          GK_CUDA_BLOCK, 0, stream>>>(
+                    gk_cu_view(src0), gk_cu_view(src1),
+                    score  ? gk_cu_view(score)  : gk_cu_view(src1), score  != NULL,
+                    blocks ? gk_cu_view(blocks) : gk_cu_view(src1), blocks != NULL,
+                    extra  ? gk_cu_view(extra)  : gk_cu_view(src1), extra  != NULL,
+                    gk_cu_view_mut(node), n_pick, n);
+            }
+            return true;
+        }
+
+        case GK_OP_CUSTOM: {
+            const enum gk_cu_internal_op iop = gk_cu_internal_op_find(node);
+
+            if (iop == GK_CU_INTERNAL_SAXPY) {
+                gk_cu_k_saxpy<<<nb, GK_CUDA_BLOCK, 0, stream>>>(
+                    (const float *) src0->data, (const float *) src1->data,
+                    (float *) node->data,
+                    gk_get_op_params_f32(node, GK_INTERNAL_OP_PARAMS), ne);
+                return true;
+            }
+
+            if (iop != GK_CU_INTERNAL_TOP_K_ROWS) {
+                return false;
+            }
+
+            // the operands sit one slot down from top_k_mask's: no mask
+            const struct gk_tensor * top_k  = node->src[0];
+            const struct gk_tensor * score  = node->src[1];
+            const struct gk_tensor * blocks = node->src[2];
+            const struct gk_tensor * extra  = node->src[3];
+
+            gk_cu_tkr a;
+            a.top_k      = gk_cu_view(top_k);
+            a.score      = score  ? gk_cu_view(score)  : gk_cu_view(top_k);
+            a.blocks     = blocks ? gk_cu_view(blocks) : gk_cu_view(top_k);
+            a.extra      = extra  ? gk_cu_view(extra)  : gk_cu_view(top_k);
+            a.has_score  = score  != NULL;
+            a.has_blocks = blocks != NULL;
+            a.has_extra  = extra  != NULL;
+            a.n_kv       = gk_get_op_params_i32(node, GK_INTERNAL_OP_PARAMS + 0);
+            a.n_group    = gk_get_op_params_i32(node, GK_INTERNAL_OP_PARAMS + 1);
+            a.n_blk      = blocks != NULL ? blocks->ne[0] : 1;
+            a.n_pick     = blocks != NULL ? blocks->ne[1] : score != NULL ? score->ne[0] : a.n_kv;
+            a.n_extra    = extra != NULL ? extra->ne[0] : 0;
+            a.n_res      = node->ne[0];
+
+            const int64_t n_top = top_k->ne[0];
+
+            if (a.n_group <= 1) {
+                a.n_group = 1;
+
+                const int64_t n_rows = node->ne[1] * node->ne[2] * node->ne[3];
+                const int64_t n_pk   = n_rows * n_top;
+                const int64_t n_tail = a.n_res - n_top * a.n_blk;
+
+                if (n_pk > 0) {
+                    gk_cu_k_top_k_rows_picks<<<gk_cu_blocks(n_pk, GK_CUDA_BLOCK),
+                                               GK_CUDA_BLOCK, 0, stream>>>(
+                        a, gk_cu_view_mut(node), n_pk);
+                }
+                if (n_tail > 0) {
+                    gk_cu_k_top_k_rows_tail<<<gk_cu_blocks(n_rows * n_tail, GK_CUDA_BLOCK),
+                                              GK_CUDA_BLOCK, 0, stream>>>(
+                        a, gk_cu_view_mut(node), n_rows * n_tail);
+                }
+                return true;
+            }
+
+            const int64_t n_grp1   = (top_k->ne[1] + a.n_group - 1) / a.n_group;
+            const int64_t n_groups = n_grp1 * top_k->ne[2] * top_k->ne[3];
+
+            // a word per (group, pick) of marks, and one more per pick - plus
+            // the group's count - of list positions
+            const size_t n_marks = (size_t) n_groups * (size_t) a.n_pick;
+            const size_t n_pos   = (size_t) n_groups * (size_t) (a.n_pick + 1);
+
+            uint32_t * rows_of = (uint32_t *) gk_cu_scratch_get(
+                scratch, (n_marks + n_pos) * sizeof(uint32_t), stream);
+            if (rows_of == NULL) {
+                return false;
+            }
+            int32_t * pos = (int32_t *) (rows_of + n_marks);
+
+            if (n_marks > 0) {
+                gk_cu_k_zero_u32<<<gk_cu_blocks((int64_t) n_marks, GK_CUDA_BLOCK),
+                                   GK_CUDA_BLOCK, 0, stream>>>(rows_of, (int64_t) n_marks);
+            }
+
+            const int64_t n_mark = n_groups * a.n_group * n_top;
+            if (n_mark > 0 && a.n_pick > 0) {
+                gk_cu_k_tkr_mark<<<gk_cu_blocks(n_mark, GK_CUDA_BLOCK),
+                                   GK_CUDA_BLOCK, 0, stream>>>(a, rows_of, n_mark);
+            }
+
+            gk_cu_k_tkr_count<<<gk_cu_blocks(n_groups, GK_CUDA_BLOCK),
+                                GK_CUDA_BLOCK, 0, stream>>>(rows_of, pos, a.n_pick, n_groups);
+
+            const int64_t n_pk = n_groups * a.n_pick * a.n_blk;
+            if (n_pk > 0) {
+                gk_cu_k_tkr_group_picks<<<gk_cu_blocks(n_pk, GK_CUDA_BLOCK),
+                                          GK_CUDA_BLOCK, 0, stream>>>(
+                    a, rows_of, pos, gk_cu_view_mut(node), n_pk);
+            }
+
+            gk_cu_k_tkr_group_tail<<<gk_cu_blocks(n_groups * a.n_res, GK_CUDA_BLOCK),
+                                     GK_CUDA_BLOCK, 0, stream>>>(
+                a, pos, gk_cu_view_mut(node), n_groups * a.n_res);
             return true;
         }
 

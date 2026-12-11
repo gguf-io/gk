@@ -72,6 +72,7 @@
 #define GKT_NVFP4  40
 #define GKT_Q1_0   41
 #define GKT_Q2_0   42
+#define GKT_F8_E4M3 43
 
 #define GK_QK 256 // the super-block size shared by the K and ternary formats
 
@@ -106,6 +107,67 @@ static __device__ __forceinline__ float gk_cu_bf2f(uint16_t bits) {
     float f;
     memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+// OCP FP8 E4M3: sign, four exponent bits (bias 7), three mantissa bits. A
+// narrow float like the two above - one byte an element, no block - and exact
+// in f32, so the f32 is built from the fields rather than computed: a normal
+// is (1 + m/8) * 2^(e-7), a subnormal m * 2^-9, and 0x7f / 0xff are the NaNs.
+// The same values as qz_f8_e4m3_to_fp32, which test_cuda holds this against
+// byte for byte.
+static __device__ __forceinline__ float gk_cu_f8e4m3(uint8_t x) {
+    const uint32_t ax = x & 0x7fu;
+    const uint32_t e  = ax >> 3;
+    const uint32_t m  = ax & 7u;
+
+    float mag;
+    if (e == 0) {
+        mag = (float) m * (1.0f / 512.0f);
+    } else {
+        const uint32_t u = ax == 0x7fu ? 0x7fc00000u : ((e + 120u) << 23) | (m << 20);
+        memcpy(&mag, &u, sizeof(mag));
+    }
+    return (x & 0x80u) ? -mag : mag;
+}
+
+// The inverse: a float to the nearest f8_e4m3 byte, ties to even, saturating
+// at +/-448 (the format has no infinity) and with NaN as 0x7f whatever its
+// sign. Step for step what qz_fp32_to_f8_e4m3 does, because a value written
+// here is read on the host and the two have to be the same byte: every
+// intermediate below is exact in f32 - a scaling by a power of two, or
+// frexpf's fraction less one - so rintf's ties-to-even is the codec's.
+static __device__ __forceinline__ uint8_t gk_cu_f2f8e4m3(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    const uint8_t sign = (uint8_t) ((bits >> 24) & 0x80u);
+    const float   x    = fabsf(v);
+
+    if (x != x) {
+        return 0x7f;
+    }
+    if (x == 0.0f) {
+        return sign;
+    }
+    if (x >= 448.0f) {                    // infinity included
+        return sign | 0x7e;
+    }
+    if (x < 0.015625f) {
+        // subnormal: steps of 2^-9, and the eighth is the first normal (0x08)
+        return sign | (uint8_t) (int) rintf(x * 512.0f);
+    }
+
+    int exp;
+    const float mant = frexpf(x, &exp) * 2.0f;   // [1, 2)
+    int e = exp + 6;
+    int m = (int) rintf((mant - 1.0f) * 8.0f);
+    if (m == 8) {
+        m = 0;
+        e++;
+    }
+    if (e > 15 || (e == 15 && m > 6)) {
+        return sign | 0x7e;
+    }
+    return sign | (uint8_t) (e << 3) | (uint8_t) m;
 }
 
 // E8M0 shared exponent, halved: the MXFP4 codebook stores doubled values.
@@ -275,6 +337,7 @@ static __device__ __host__ __forceinline__ int gk_cu_type_size(int type) {
         case GKT_BF16:   return 2;
         case GKT_F64:    return 8;
         case GKT_I8:     return 1;
+        case GKT_F8_E4M3:return 1;
         case GKT_I16:    return 2;
         case GKT_I32:    return 4;
         case GKT_I64:    return 8;
@@ -318,7 +381,7 @@ static __device__ __host__ __forceinline__ int gk_cu_type_size(int type) {
 // instantiation of.
 static __host__ __forceinline__ bool gk_cu_type_supported(int type) {
     switch (type) {
-        case GKT_F32: case GKT_F16: case GKT_BF16:
+        case GKT_F32: case GKT_F16: case GKT_BF16: case GKT_F8_E4M3:
         case GKT_Q4_0: case GKT_Q4_1: case GKT_Q5_0: case GKT_Q5_1: case GKT_Q8_0:
         case GKT_Q1_0: case GKT_Q2_0: case GKT_MXFP4: case GKT_NVFP4:
         case GKT_Q2_K: case GKT_Q3_K: case GKT_Q4_K: case GKT_Q5_K: case GKT_Q6_K:
@@ -343,6 +406,7 @@ static __host__ __forceinline__ bool gk_cu_type_supported(int type) {
         case GKT_F32:    LAUNCH(GKT_F32);    break;                           \
         case GKT_F16:    LAUNCH(GKT_F16);    break;                           \
         case GKT_BF16:   LAUNCH(GKT_BF16);   break;                           \
+        case GKT_F8_E4M3:LAUNCH(GKT_F8_E4M3);break;                           \
         case GKT_Q4_0:   LAUNCH(GKT_Q4_0);   break;                           \
         case GKT_Q4_1:   LAUNCH(GKT_Q4_1);   break;                           \
         case GKT_Q5_0:   LAUNCH(GKT_Q5_0);   break;                           \
@@ -1723,7 +1787,7 @@ static __device__ __forceinline__ void gk_cu_blk_run_t(const uint8_t * b, int j0
 // caller above has a block to find.
 template <int TYPE>
 static __device__ __forceinline__ constexpr bool gk_cu_is_blocked() {
-    return TYPE != GKT_F32 && TYPE != GKT_F16 && TYPE != GKT_BF16 &&
+    return TYPE != GKT_F32 && TYPE != GKT_F16 && TYPE != GKT_BF16 && TYPE != GKT_F8_E4M3 &&
            TYPE != GKT_I8  && TYPE != GKT_I16 && TYPE != GKT_I32 && TYPE != GKT_I64;
 }
 
@@ -1754,6 +1818,7 @@ static __device__ __forceinline__ float gk_cu_row_elem_t(const void * row, int64
     if (TYPE == GKT_F32)  { return ((const float *)    p)[i]; }
     if (TYPE == GKT_F16)  { return __half2float(((const __half *) p)[i]); }
     if (TYPE == GKT_BF16) { return gk_cu_bf2f(((const uint16_t *) p)[i]); }
+    if (TYPE == GKT_F8_E4M3) { return gk_cu_f8e4m3(p[i]); }
     if (TYPE == GKT_I32)  { return (float) ((const int32_t *) p)[i]; }
     if (TYPE == GKT_I64)  { return (float) ((const int64_t *) p)[i]; }
     if (TYPE == GKT_I16)  { return (float) ((const int16_t *) p)[i]; }
@@ -1802,6 +1867,7 @@ static __device__ __forceinline__ float gk_cu_row_elem(const void * row, int typ
         case GKT_F32:  return ((const float *)    p)[i];
         case GKT_F16:  return __half2float(((const __half *) p)[i]);
         case GKT_BF16: return gk_cu_bf2f(((const uint16_t *) p)[i]);
+        case GKT_F8_E4M3: return gk_cu_f8e4m3(p[i]);
         case GKT_I32:  return (float) ((const int32_t *) p)[i];
         case GKT_I64:  return (float) ((const int64_t *) p)[i];
         case GKT_I16:  return (float) ((const int16_t *) p)[i];

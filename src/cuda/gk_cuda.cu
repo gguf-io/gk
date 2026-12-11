@@ -866,7 +866,14 @@ static bool gk_cu_fuse_on(void) {
 // first cut fused everything through the generic accessor and lost ~5% to
 // the very pairs it replaced.
 static bool gk_cu_fuse_flat(const struct gk_tensor * t) {
+    // gk_is_contiguous does not look at the stride of a dimension of extent
+    // one, so a view of {n, 1, rows} cut out of wider rows passes it with
+    // padding between its rows. The fused kernels index their operands as one
+    // flat array, so the strides are checked here outright.
     return t != NULL && (int) t->type == GK_TYPE_F32 && gk_is_contiguous(t) &&
+           t->nb[1] == t->nb[0] * (size_t) t->ne[0] &&
+           t->nb[2] == t->nb[1] * (size_t) t->ne[1] &&
+           t->nb[3] == t->nb[2] * (size_t) t->ne[2] &&
            t->ne[0] % 4 == 0;
 }
 

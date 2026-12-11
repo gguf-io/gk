@@ -47,6 +47,7 @@ static const enum gk_type g_weight_types[] = {
     GK_TYPE_IQ3_XXS, GK_TYPE_IQ3_S,
     GK_TYPE_TQ1_0, GK_TYPE_TQ2_0,
     GK_TYPE_MXFP4, GK_TYPE_NVFP4, GK_TYPE_Q1_0, GK_TYPE_Q2_0,
+    GK_TYPE_F8_E4M3,
 };
 
 static float input_value(int i) {
@@ -443,7 +444,7 @@ static struct gk_tensor * build_ssm_scan_common(struct gk_ctx * ctx, struct gk_t
     in[6] = gk_new_tensor_1d(ctx, GK_TYPE_I32, n_seqs);
     *n_in = 7;
 
-    return gk_ssm_scan(ctx, in[0], in[1], in[2], in[3], in[4], in[5], in[6]);
+    return gk_ssm_scan(ctx, in[0], in[1], in[2], in[3], in[4], in[5], in[6], 1);
 }
 
 static struct gk_tensor * build_ssm_scan_m2(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
@@ -1678,6 +1679,30 @@ static struct gk_tensor * build_mma_nvfp4_wide5(struct gk_ctx * ctx, struct gk_t
 
 // Higher dimensions, and src0 with fewer of them than src1 so the broadcast
 // divisors are exercised rather than left at one.
+// f8_e4m3 weights on the same tile: a_type is src0's here, btype src1's
+static struct {
+    int64_t k, rows, cols;
+    enum gk_type btype;
+    bool strided;
+} g_f8t;
+
+static struct gk_tensor * build_mma_f8(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    *n_in = 2;
+    in[1] = gk_new_tensor_2d(ctx, g_f8t.btype, g_f8t.k, g_f8t.cols);
+    if (g_f8t.strided) {
+        in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F8_E4M3, g_f8t.k, 2 * g_f8t.rows);
+        return gk_mul_mat(ctx, gk_view_2d(ctx, in[0], g_f8t.k, g_f8t.rows, 2 * in[0]->nb[1], 0), in[1]);
+    }
+    in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F8_E4M3, g_f8t.k, g_f8t.rows);
+    return gk_mul_mat(ctx, in[0], in[1]);
+}
+
+static int run_mma_f8(gk_backend_t gpu, const char * name, int64_t k, int64_t rows, int64_t cols,
+                      enum gk_type btype, bool strided) {
+    g_f8t.k = k; g_f8t.rows = rows; g_f8t.cols = cols; g_f8t.btype = btype; g_f8t.strided = strided;
+    return run_op_tol(gpu, name, build_mma_f8, 5e-3f);
+}
+
 static struct gk_tensor * build_mma_f16_batched(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
     in[0] = gk_new_tensor_3d(ctx, GK_TYPE_F16, 128, 700, 2);
     in[1] = gk_new_tensor_3d(ctx, GK_TYPE_F32, 128, 140, 4);
@@ -1949,6 +1974,26 @@ static struct gk_tensor * build_anima_dit_fa(struct gk_ctx * ctx, struct gk_tens
 static int run_op_tol(gk_backend_t gpu, const char * name, op_builder build, float tol);
 static int run_op(gk_backend_t gpu, const char * name, op_builder build);
 
+// Three hooks for the ops whose inputs or outputs the generic harness cannot
+// make meaningful by itself. All are NULL/false outside the cases that set
+// them.
+//
+//   g_fill_hook   called for every input after the default fill, with the
+//                 tensor and the bytes about to be written to both sides: an
+//                 index operand needs valid indices (and the invalid ones the
+//                 op promises to ignore), a mask needs its infinities.
+//   g_cmp_exact   compare the result bit for bit instead of within a
+//                 tolerance: an integer list, or a mask whose -inf cells no
+//                 difference can be taken of.
+//   g_cmp_skip    elements of the result the op leaves unwritten (a snapshot
+//                 slot older than the sequence), which neither side defines.
+typedef void (*fill_hook_t)(int i, const struct gk_tensor * t, void * values);
+typedef bool (*cmp_skip_t)(int64_t idx);
+
+static fill_hook_t g_fill_hook = NULL;
+static bool        g_cmp_exact = false;
+static cmp_skip_t  g_cmp_skip  = NULL;
+
 // Most ops are exact to f32 rounding against the CPU and are held to 1e-4. Two
 // families legitimately are not, and loosening those here is the difference
 // between a suite that catches a regression and one that always prints
@@ -2045,6 +2090,10 @@ static int run_op_tol(gk_backend_t gpu, const char * name, op_builder build, flo
             free(f);
         }
 
+        if (g_fill_hook != NULL) {
+            g_fill_hook(i, cpu_in[i], values);
+        }
+
         memcpy(cpu_in[i]->data, values, bytes);
         gk_backend_tensor_set(gpu_in[i], values, 0, bytes);
         free(values);
@@ -2066,6 +2115,42 @@ static int run_op_tol(gk_backend_t gpu, const char * name, op_builder build, flo
     float max_rel = 0.0f;
     float * dump_got = NULL;
     float * dump_exp = NULL;
+
+    if (no > 0 && g_cmp_exact) {
+        // Bit for bit, element by element in the result's own type.
+        const size_t out_bytes = gk_nbytes(gpu_out);
+        const size_t ts        = gk_type_size(gpu_out->type);
+        char * raw = (char *) malloc(out_bytes);
+        if (raw == NULL) {
+            return 1;
+        }
+        gk_backend_tensor_get(gpu_out, raw, 0, out_bytes);
+
+        for (int64_t i = 0; i < no; ++i) {
+            if (g_cmp_skip != NULL && g_cmp_skip(i)) {
+                continue;
+            }
+            if (memcmp(raw + i * ts, (const char *) cpu_out->data + i * ts, ts) != 0) {
+                if (bad < 4 && getenv("GK_TEST_DUMP") != NULL) {
+                    unsigned long long a = 0, b = 0;
+                    memcpy(&a, raw + i * ts, ts);
+                    memcpy(&b, (const char *) cpu_out->data + i * ts, ts);
+                    printf("      [%lld] device %llx  cpu %llx\n", (long long) i, a, b);
+                }
+                bad++;
+            }
+        }
+        free(raw);
+
+        printf("  %-14s %5lld outputs compared exactly, %d mismatches%s\n",
+               name, (long long) no, bad, bad == 0 ? "" : "  FAIL");
+
+        gk_free(cpu_ctx);
+        gk_gallocr_free(alloc);
+        gk_free(gpu_ctx);
+
+        return bad == 0 ? 0 : 1;
+    }
 
     if (no > 0) {
         // The output need not be f32 - im2col hands a convolution an f16
@@ -2092,6 +2177,9 @@ static int run_op_tol(gk_backend_t gpu, const char * name, op_builder build, flo
 
         const float * expected = exp_buf;
         for (int64_t i = 0; i < no; ++i) {
+            if (g_cmp_skip != NULL && g_cmp_skip(i)) {
+                continue;
+            }
             const float diff = fabsf(got[i] - expected[i]);
             if (diff > max_abs) {
                 max_abs = diff;
@@ -2721,6 +2809,49 @@ static int run_argsort(gk_backend_t gpu, const char * name,
 // GK_TEST_H2D=1: time the host-to-device upload the model manager's staging
 // does, whole and in 32 MB tensors, with the pinned pipeline on
 // (default) or off (GK_CUDA_H2D_STAGE=0).
+// GK_TEST_F8_BENCH=1: one f8_e4m3 matmul at a model's shapes, timed. Run it
+// with and without GK_MM_F8_F16=0 to compare the half tile with the float one.
+static int bench_f8(gk_backend_t gpu) {
+    static const int64_t shapes[][3] = { // k, rows, cols
+        { 2048, 2048, 512 }, { 4096, 4096, 512 }, { 4096, 4096, 64 }, { 1536, 6144, 256 },
+    };
+    for (size_t is = 0; is < sizeof(shapes) / sizeof(shapes[0]); ++is) {
+        const int64_t k = shapes[is][0], rows = shapes[is][1], cols = shapes[is][2];
+        struct gk_ctx * ctx = gk_init((struct gk_init_params) {
+            .mem_size = 1u << 20, .mem_buffer = NULL, .no_alloc = true,
+        });
+        struct gk_tensor * w = gk_new_tensor_2d(ctx, GK_TYPE_F8_E4M3, k, rows);
+        struct gk_tensor * x = gk_new_tensor_2d(ctx, GK_TYPE_F32, k, cols);
+        struct gk_tensor * out = gk_mul_mat(ctx, w, x);
+        gk_set_output(out);
+        struct gk_cgraph * graph = gk_new_graph(ctx);
+        gk_build_forward_expand(graph, out);
+        struct gk_gallocr * alloc = gk_gallocr_new(gk_backend_get_default_buffer_type(gpu));
+        if (alloc == NULL || !gk_gallocr_alloc_graph(alloc, graph)) {
+            return 1;
+        }
+        uint8_t * wb = (uint8_t *) malloc((size_t) (k * rows));
+        float   * xb = (float *)   malloc((size_t) (k * cols) * sizeof(float));
+        for (int64_t i = 0; i < k * rows; ++i) { wb[i] = (uint8_t) ((i * 37) % 120); }
+        for (int64_t i = 0; i < k * cols; ++i) { xb[i] = input_value((int) (i % 100000)); }
+        gk_backend_tensor_set(w, wb, 0, (size_t) (k * rows));
+        gk_backend_tensor_set(x, xb, 0, (size_t) (k * cols) * sizeof(float));
+        for (int i = 0; i < 3; ++i) { gk_backend_graph_compute(gpu, graph); }
+        gk_backend_synchronize(gpu);
+        const int iters = 20;
+        const double t0 = h2d_now_ms();
+        for (int i = 0; i < iters; ++i) { gk_backend_graph_compute(gpu, graph); }
+        gk_backend_synchronize(gpu);
+        const double ms = (h2d_now_ms() - t0) / iters;
+        printf("f8 matmul %lldx%lldx%lld: %.3f ms, %.0f GFLOP/s\n", (long long) rows, (long long) cols,
+               (long long) k, ms, 2.0 * (double) k * rows * cols / (ms * 1e6));
+        free(wb); free(xb);
+        gk_gallocr_free(alloc);
+        gk_free(ctx);
+    }
+    return 0;
+}
+
 static int bench_h2d(gk_backend_t gpu) {
     const size_t bytes = (size_t) 2048u << 20;   // 2 GB
     struct gk_ctx * ctx = gk_init((struct gk_init_params) {
@@ -2761,6 +2892,1051 @@ static int bench_h2d(gk_backend_t gpu) {
     return 0;
 }
 
+// --------------------------------------------------------------------------
+// The forms that used to be CPU-only.
+//
+// Every op here already had a CPU kernel that was checked against the
+// reference, and a device backend that declined the form. Each case below is
+// one of those forms on the device against that CPU kernel. The builders take
+// their shapes from a small parameter block per family, set just before the
+// run, because a builder is called twice - once per context - and has to build
+// the same graph both times.
+// --------------------------------------------------------------------------
+
+// ---- rope with an offset, unrounded bounds, and the inverse rotation ------
+
+static struct {
+    int64_t ne0, n_head, n_tok;
+    int     n_dims, mode, n_offs;
+    bool    back, no_truncate, yarn, ff;
+    int     sections[GK_MROPE_SECTIONS];
+} g_rp;
+
+static struct gk_tensor * build_rope_form(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    const bool multi = (g_rp.mode & GK_ROPE_TYPE_MROPE) != 0;
+
+    in[0] = gk_new_tensor_3d(ctx, GK_TYPE_F32, g_rp.ne0, g_rp.n_head, g_rp.n_tok);
+    in[1] = gk_new_tensor_1d(ctx, GK_TYPE_I32, multi ? 4 * g_rp.n_tok : g_rp.n_tok);
+    *n_in = 2;
+
+    struct gk_tensor * ff = NULL;
+    if (g_rp.ff) {
+        // the CPU pass tabulates angles across the whole row, so the factors
+        // cover it
+        in[2] = gk_new_tensor_1d(ctx, GK_TYPE_F32, g_rp.ne0 / 2);
+        ff = in[2];
+        *n_in = 3;
+    }
+
+    // a stretched context, so the correction band - and where its bounds fall
+    // - is part of the answer
+    const int   n_ctx_orig = g_rp.yarn ? 16 : 0;
+    const float freq_scale = g_rp.yarn ? 0.25f : 1.0f;
+    const float ext_factor = g_rp.yarn ? 1.0f : 0.0f;
+    const float attn       = g_rp.yarn ? 1.1f : 1.0f;
+
+    struct gk_tensor * r;
+    if (multi) {
+        r = g_rp.back
+            ? gk_rope_multi_back(ctx, in[0], in[1], ff, g_rp.n_dims, g_rp.sections, g_rp.mode,
+                                 n_ctx_orig, 10000.0f, freq_scale, ext_factor, attn, 32.0f, 1.0f)
+            : gk_rope_multi(ctx, in[0], in[1], ff, g_rp.n_dims, g_rp.sections, g_rp.mode,
+                            n_ctx_orig, 10000.0f, freq_scale, ext_factor, attn, 32.0f, 1.0f);
+    } else {
+        r = g_rp.back
+            ? gk_rope_ext_back(ctx, in[0], in[1], ff, g_rp.n_dims, g_rp.mode,
+                               n_ctx_orig, 10000.0f, freq_scale, ext_factor, attn, 32.0f, 1.0f)
+            : gk_rope_ext(ctx, in[0], in[1], ff, g_rp.n_dims, g_rp.mode,
+                          n_ctx_orig, 10000.0f, freq_scale, ext_factor, attn, 32.0f, 1.0f);
+    }
+
+    if (g_rp.n_offs != 0) {
+        gk_rope_set_offset(r, g_rp.n_offs);
+    }
+    if (g_rp.no_truncate) {
+        gk_rope_set_truncate(r, false);
+    }
+    return r;
+}
+
+static void fill_rope_form(int i, const struct gk_tensor * t, void * values) {
+    if (i == 2) {
+        // frequency factors near one; the generic fill crosses zero
+        for (int64_t j = 0; j < gk_nelements(t); ++j) {
+            ((float *) values)[j] = 1.0f + 0.03f * (float) (j % 7);
+        }
+    }
+}
+
+static int run_rope_form(gk_backend_t gpu, const char * name, int64_t ne0, int n_dims, int mode,
+                         int n_offs, bool back, bool no_truncate, bool yarn, bool ff) {
+    g_rp.ne0 = ne0; g_rp.n_head = 3; g_rp.n_tok = 11;
+    g_rp.n_dims = n_dims; g_rp.mode = mode; g_rp.n_offs = n_offs;
+    g_rp.back = back; g_rp.no_truncate = no_truncate; g_rp.yarn = yarn; g_rp.ff = ff;
+    g_rp.sections[0] = 4; g_rp.sections[1] = 6; g_rp.sections[2] = 6; g_rp.sections[3] = 0;
+
+    g_fill_hook = fill_rope_form;
+    const int r = run_op(gpu, name, build_rope_form);
+    g_fill_hook = NULL;
+    return r;
+}
+
+// ---- glu ------------------------------------------------------------------
+
+static struct {
+    enum gk_type type;
+    bool split, swapped;
+    int  op;
+} g_gl;
+
+static struct gk_tensor * build_glu_form(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    if (g_gl.split) {
+        in[0] = gk_new_tensor_3d(ctx, g_gl.type, 70, 5, 3);
+        in[1] = gk_new_tensor_3d(ctx, g_gl.type, 70, 5, 3);
+        *n_in = 2;
+        // the limit sits inside the fill's range, so all three clamps bite
+        return g_gl.op == GK_GLU_OP_SWIGLU_CLAMP
+            ? gk_swiglu_clamp(ctx, in[0], in[1], 0.3f)
+            : gk_swiglu_oai(ctx, in[0], in[1], 1.702f, 0.3f);
+    }
+
+    in[0] = gk_new_tensor_3d(ctx, g_gl.type, 140, 5, 3);
+    *n_in = 1;
+    struct gk_tensor * r = gk_glu(ctx, in[0], (enum gk_glu_op) g_gl.op, g_gl.swapped);
+    gk_set_op_params_f32(r, 2, 1.702f);
+    gk_set_op_params_f32(r, 3, 0.3f);
+    return r;
+}
+
+static int run_glu_form(gk_backend_t gpu, const char * name, int op, enum gk_type type,
+                        bool split, bool swapped, float tol) {
+    g_gl.op = op; g_gl.type = type; g_gl.split = split; g_gl.swapped = swapped;
+    return run_op_tol(gpu, name, build_glu_form, tol);
+}
+
+// ---- the id ops: mul_id, add_id and mul_mat_id with empty slots -----------
+
+static struct {
+    int     which;      // 0 mul_id, 1 add_id, 2 mul_mat_id
+    int64_t n, n_slots, n_tok, n_exp;
+    bool    per_channel;  // mul_id: a factor per channel rather than per row
+    bool    per_slot;     // mul_mat_id: an activation row per slot
+    bool    no_neg;       // every id valid
+    bool    all_neg;      // every id -1
+    enum gk_type wtype;
+} g_id;
+
+static struct gk_tensor * build_id_form(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    *n_in = 3;
+    if (g_id.which == 2) {
+        const int64_t k = 96;
+        in[0] = gk_new_tensor_3d(ctx, g_id.wtype, k, g_id.n, g_id.n_exp);
+        in[1] = gk_new_tensor_3d(ctx, GK_TYPE_F32, k, g_id.per_slot ? g_id.n_slots : 1, g_id.n_tok);
+        in[2] = gk_new_tensor_2d(ctx, GK_TYPE_I32, g_id.n_slots, g_id.n_tok);
+        return gk_mul_mat_id(ctx, in[0], in[1], in[2]);
+    }
+
+    in[0] = gk_new_tensor_3d(ctx, GK_TYPE_F32, g_id.n, g_id.n_slots, g_id.n_tok);
+    in[1] = gk_new_tensor_2d(ctx, GK_TYPE_F32,
+                             g_id.which == 0 && !g_id.per_channel ? 1 : g_id.n, g_id.n_exp);
+    in[2] = gk_new_tensor_2d(ctx, GK_TYPE_I32, g_id.n_slots, g_id.n_tok);
+    return g_id.which == 0 ? gk_mul_id(ctx, in[0], in[1], in[2])
+                           : gk_add_id(ctx, in[0], in[1], in[2]);
+}
+
+static void fill_id_form(int i, const struct gk_tensor * t, void * values) {
+    if (i != 2) {
+        return;
+    }
+    for (int64_t j = 0; j < gk_nelements(t); ++j) {
+        int32_t id;
+        if (g_id.all_neg) {
+            id = -1;
+        } else if (g_id.no_neg) {
+            id = (int32_t) ((j * 7 + 3) % g_id.n_exp);
+        } else {
+            // every expert, the last one included, and -1 about one slot in n_exp+1
+            id = (int32_t) ((j * 7 + 3) % (g_id.n_exp + 1)) - 1;
+        }
+        ((int32_t *) values)[j] = id;
+    }
+}
+
+static int run_id_form(gk_backend_t gpu, const char * name, int which, bool flag,
+                       bool no_neg, bool all_neg, enum gk_type wtype, float tol) {
+    g_id.which = which; g_id.n = 37; g_id.n_slots = 4; g_id.n_tok = 9; g_id.n_exp = 6;
+    g_id.per_channel = flag; g_id.per_slot = flag;
+    g_id.no_neg = no_neg; g_id.all_neg = all_neg; g_id.wtype = wtype;
+
+    g_fill_hook = fill_id_form;
+    const int r = run_op_tol(gpu, name, build_id_form, tol);
+    g_fill_hook = NULL;
+    return r;
+}
+
+// ---- top_k_mask and the internal top_k_rows -------------------------------
+
+static struct {
+    enum gk_type type;      // the mask's (top_k_mask) or the result's (top_k_rows)
+    int64_t n_kv, n_top, n_pick, n_blk, n_extra;
+    int64_t r1, r2, r3;     // the rows
+    bool    has_score, has_blocks, has_extra;
+    bool    bcast_mask;     // one mask row for every result row
+    int     picks;          // 0 mixed, 1 all -1, 2 all out of range
+    int64_t n_group, n_res; // top_k_rows only
+    bool    rows_op;
+} g_tk;
+
+// inputs, in order: [mask], top_k, [score], [blocks], [extra]
+static struct gk_tensor * build_top_k_form(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    int n = 0;
+
+    struct gk_tensor * mask = NULL;
+    if (!g_tk.rows_op) {
+        mask = g_tk.bcast_mask
+            ? gk_new_tensor_1d(ctx, g_tk.type, g_tk.n_kv)
+            : gk_new_tensor_4d(ctx, g_tk.type, g_tk.n_kv, g_tk.r1, g_tk.r2, g_tk.r3);
+        in[n++] = mask;
+    }
+
+    struct gk_tensor * top_k = gk_new_tensor_4d(ctx, GK_TYPE_I32, g_tk.n_top, g_tk.r1, g_tk.r2, g_tk.r3);
+    in[n++] = top_k;
+
+    struct gk_tensor * score = NULL, * blocks = NULL, * extra = NULL;
+    if (g_tk.has_score) {
+        score = gk_new_tensor_4d(ctx, GK_TYPE_F32, g_tk.n_pick, g_tk.r1, g_tk.r2, g_tk.r3);
+        in[n++] = score;
+    }
+    if (g_tk.has_blocks) {
+        blocks = gk_new_tensor_2d(ctx, GK_TYPE_I32, g_tk.n_blk, g_tk.n_pick);
+        in[n++] = blocks;
+    }
+    if (g_tk.has_extra) {
+        extra = gk_new_tensor_4d(ctx, GK_TYPE_I32, g_tk.n_extra, g_tk.r1, g_tk.r2, g_tk.r3);
+        in[n++] = extra;
+    }
+    *n_in = n;
+
+    if (!g_tk.rows_op) {
+        return gk_top_k_mask(ctx, mask, top_k, score, blocks, extra);
+    }
+
+    // The internal op: a custom node with no function, named by its context
+    // pointer, its two parameters after the custom block.
+    const int64_t n_grp1 = (g_tk.r1 + g_tk.n_group - 1) / g_tk.n_group;
+    const int64_t ne1    = g_tk.type == GK_TYPE_I32 ? n_grp1 : n_grp1 * g_tk.n_group;
+
+    struct gk_tensor * args[4] = { top_k, score, blocks, extra };
+    struct gk_tensor * r = gk_custom_4d(ctx, g_tk.type, g_tk.n_res, ne1, g_tk.r2, g_tk.r3,
+                                        args, 4, NULL, GK_N_TASKS_MAX,
+                                        (void *) "ggml_internal_top_k_rows");
+    gk_set_op_params_i32(r, GK_INTERNAL_OP_PARAMS + 0, (int32_t) g_tk.n_kv);
+    gk_set_op_params_i32(r, GK_INTERNAL_OP_PARAMS + 1, (int32_t) g_tk.n_group);
+    return r;
+}
+
+static void fill_top_k_form(int i, const struct gk_tensor * t, void * values) {
+    const int64_t n = gk_nelements(t);
+
+    // which operand this is, from the order the builder made them in
+    int at = i;
+    const bool is_mask = !g_tk.rows_op && at == 0;
+    if (!g_tk.rows_op) { at--; }
+    const bool is_top_k = at == 0;
+    at--;
+    bool is_score = false, is_blocks = false, is_extra = false;
+    if (!is_mask && !is_top_k) {
+        if (g_tk.has_score)  { if (at == 0) { is_score = true; }  at--; }
+        if (g_tk.has_blocks) { if (at == 0 && !is_score) { is_blocks = true; } at--; }
+        if (g_tk.has_extra)  { if (at == 0 && !is_score && !is_blocks) { is_extra = true; } at--; }
+    }
+
+    if (is_mask) {
+        // finite cells whose exact bits have to survive, and cells that were
+        // already -inf
+        for (int64_t j = 0; j < n; ++j) {
+            const bool inf = (j % 5) == 3;
+            if (t->type == GK_TYPE_F16) {
+                if (inf) { ((gk_fp16_t *) values)[j] = gk_fp32_to_fp16(-INFINITY); }
+            } else if (inf) {
+                ((float *) values)[j] = -INFINITY;
+            }
+        }
+    } else if (is_top_k) {
+        const int64_t n_top = t->ne[0];
+        for (int64_t j = 0; j < n; ++j) {
+            const int64_t row = j / n_top, kk = j % n_top;
+            int32_t p;
+            if (g_tk.picks == 1) {
+                p = -1;
+            } else if (g_tk.picks == 2) {
+                p = (int32_t) (g_tk.n_pick + kk);
+            } else {
+                // distinct within a row the way top_k's are, with one slot of
+                // each row empty and one out of range
+                p = (int32_t) ((row * 5 + kk * 3) % g_tk.n_pick);
+                if (kk == (row % n_top))            { p = -1; }
+                if (kk == ((row + 2) % n_top))      { p = (int32_t) g_tk.n_pick + 1; }
+            }
+            ((int32_t *) values)[j] = p;
+        }
+    } else if (is_score) {
+        // a -inf and a NaN here and there: picks that were never candidates
+        for (int64_t j = 0; j < n; ++j) {
+            if (j % 11 == 4) { ((float *) values)[j] = -INFINITY; }
+            if (j % 23 == 7) { ((float *) values)[j] = NAN; }
+        }
+    } else if (is_blocks) {
+        // each pick's member cells, with the padded blocks' sentinel (n_kv)
+        // and a -1 mixed in
+        for (int64_t j = 0; j < n; ++j) {
+            int32_t c = (int32_t) ((j * 3 + 1) % (g_tk.n_kv + 2)) - 1;
+            if (j % 13 == 5) { c = (int32_t) g_tk.n_kv; }
+            ((int32_t *) values)[j] = c;
+        }
+    } else if (is_extra) {
+        for (int64_t j = 0; j < n; ++j) {
+            int32_t c = (int32_t) ((j * 17 + 2) % (g_tk.n_kv + 3)) - 1;
+            ((int32_t *) values)[j] = c;
+        }
+    }
+}
+
+static int run_top_k_form(gk_backend_t gpu, const char * name) {
+    g_fill_hook = fill_top_k_form;
+    g_cmp_exact = true;
+    const int r = run_op(gpu, name, build_top_k_form);
+    g_cmp_exact = false;
+    g_fill_hook = NULL;
+    return r;
+}
+
+static void tk_set(enum gk_type type, int64_t n_kv, int64_t n_top, int64_t n_pick,
+                   int64_t n_blk, int64_t n_extra, int64_t r1, int64_t r2, int64_t r3,
+                   bool score, bool blocks, bool extra) {
+    memset(&g_tk, 0, sizeof(g_tk));
+    g_tk.type = type; g_tk.n_kv = n_kv; g_tk.n_top = n_top; g_tk.n_pick = n_pick;
+    g_tk.n_blk = n_blk; g_tk.n_extra = n_extra; g_tk.r1 = r1; g_tk.r2 = r2; g_tk.r3 = r3;
+    g_tk.has_score = score; g_tk.has_blocks = blocks; g_tk.has_extra = extra;
+    g_tk.n_group = 1;
+}
+
+// ---- internal saxpy -------------------------------------------------------
+
+static struct gk_tensor * build_saxpy(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    in[0] = gk_new_tensor_3d(ctx, GK_TYPE_F32, 33, 5, 3);
+    in[1] = gk_new_tensor_3d(ctx, GK_TYPE_F32, 33, 5, 3);
+    *n_in = 2;
+    struct gk_tensor * r = gk_custom_4d(ctx, GK_TYPE_F32, 33, 5, 3, 1, in, 2, NULL,
+                                        GK_N_TASKS_MAX, (void *) "ggml_internal_saxpy");
+    gk_set_op_params_f32(r, GK_INTERNAL_OP_PARAMS, -0.37f);
+    return r;
+}
+
+// ---- fused attention over row lists, and with an indexed bias -------------
+
+static struct {
+    int64_t n_batch, n_head, n_head_kv, n_stream, n_kv, n_cols, DK, DV, n_bins;
+    enum gk_type kv_type;
+    bool rows, bias, sinks;
+    bool dead_stream;      // stream 0's whole list is -1
+    float max_bias, softcap;
+} g_fs;
+
+// inputs: q, k, v, mask, [rows], [bias, bias_idxs], [sinks]
+static struct gk_tensor * build_fa_sparse(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    int n = 0;
+    // without a row list K and V carry the streams themselves
+    const int64_t kv3 = g_fs.rows ? 1 : g_fs.n_stream;
+
+    struct gk_tensor * q = gk_new_tensor_4d(ctx, GK_TYPE_F32, g_fs.DK, g_fs.n_batch, g_fs.n_head, g_fs.n_stream);
+    struct gk_tensor * k = gk_new_tensor_4d(ctx, g_fs.kv_type, g_fs.DK, g_fs.n_kv, g_fs.n_head_kv, kv3);
+    struct gk_tensor * v = gk_new_tensor_4d(ctx, g_fs.kv_type, g_fs.DV, g_fs.n_kv, g_fs.n_head_kv, kv3);
+    struct gk_tensor * m = gk_new_tensor_4d(ctx, GK_TYPE_F16, g_fs.n_cols, g_fs.n_batch, 1, g_fs.n_stream);
+    in[n++] = q; in[n++] = k; in[n++] = v; in[n++] = m;
+
+    struct gk_tensor * rows = NULL;
+    if (g_fs.rows) {
+        rows = gk_new_tensor_2d(ctx, GK_TYPE_I32, g_fs.n_cols, g_fs.n_stream);
+        in[n++] = rows;
+    }
+
+    const float scale = 1.0f / sqrtf((float) g_fs.DK);
+    struct gk_tensor * out = g_fs.rows
+        ? gk_flash_attn_ext_rows(ctx, q, k, v, m, rows, scale, g_fs.max_bias, g_fs.softcap)
+        : gk_flash_attn_ext(ctx, q, k, v, m, scale, g_fs.max_bias, g_fs.softcap);
+
+    if (g_fs.bias) {
+        struct gk_tensor * bias = gk_new_tensor_3d(ctx, GK_TYPE_F32, g_fs.n_bins, g_fs.n_head,
+                                                   g_fs.n_batch * g_fs.n_stream);
+        struct gk_tensor * bidx = gk_new_tensor_2d(ctx, GK_TYPE_I32, g_fs.n_cols,
+                                                   g_fs.n_batch * g_fs.n_stream);
+        in[n++] = bias; in[n++] = bidx;
+        gk_flash_attn_ext_set_bias(out, bias, bidx);
+    }
+    if (g_fs.sinks) {
+        struct gk_tensor * sk = gk_new_tensor_1d(ctx, GK_TYPE_F32, g_fs.n_head);
+        in[n++] = sk;
+        gk_flash_attn_ext_add_sinks(out, sk);
+    }
+    *n_in = n;
+    return out;
+}
+
+static void fill_fa_sparse(int i, const struct gk_tensor * t, void * values) {
+    const int64_t n = gk_nelements(t);
+    const int i_rows = g_fs.rows ? 4 : -1;
+    const int i_bidx = g_fs.bias ? (g_fs.rows ? 6 : 5) : -1;
+
+    if (i == 3) {
+        // The mask: mostly open, a band of each query's columns closed, and
+        // the first third closed outright so that the leading slices of a
+        // split see nothing at all.
+        for (int64_t j = 0; j < n; ++j) {
+            const int64_t ic = j % g_fs.n_cols;
+            const int64_t iq = j / g_fs.n_cols;
+            const bool open = ic >= g_fs.n_cols / 3 && ((ic + iq) % 7) != 2;
+            ((gk_fp16_t *) values)[j] = gk_fp32_to_fp16(open ? 0.0f : -INFINITY);
+        }
+    } else if (i == i_rows) {
+        for (int64_t j = 0; j < n; ++j) {
+            const int64_t ic = j % g_fs.n_cols;
+            const int64_t is = j / g_fs.n_cols;
+            // a scattered walk over the cache, different per stream, with an
+            // empty place now and then
+            int32_t r = (int32_t) ((ic * 37 + is * 101 + 5) % g_fs.n_kv);
+            if ((ic + is) % 9 == 4) { r = -1; }
+            if (g_fs.dead_stream && is == 0) { r = -1; }
+            ((int32_t *) values)[j] = r;
+        }
+    } else if (i == i_bidx) {
+        for (int64_t j = 0; j < n; ++j) {
+            ((int32_t *) values)[j] = (int32_t) ((j * 5 + j / g_fs.n_cols) % g_fs.n_bins);
+        }
+    }
+}
+
+static int run_fa_sparse(gk_backend_t gpu, const char * name) {
+    g_fill_hook = fill_fa_sparse;
+    const int r = run_op_tol(gpu, name, build_fa_sparse, 1e-4f);
+    g_fill_hook = NULL;
+    return r;
+}
+
+static void fs_set(int64_t n_batch, int64_t n_head, int64_t n_head_kv, int64_t n_stream,
+                   int64_t n_kv, int64_t n_cols, int64_t DK, int64_t DV,
+                   enum gk_type kv_type, bool rows, bool bias, bool sinks) {
+    memset(&g_fs, 0, sizeof(g_fs));
+    g_fs.n_batch = n_batch; g_fs.n_head = n_head; g_fs.n_head_kv = n_head_kv;
+    g_fs.n_stream = n_stream; g_fs.n_kv = n_kv; g_fs.n_cols = n_cols;
+    g_fs.DK = DK; g_fs.DV = DV; g_fs.kv_type = kv_type;
+    g_fs.rows = rows; g_fs.bias = bias; g_fs.sinks = sinks;
+    g_fs.n_bins = 13;
+}
+
+// ---- the delta rule's replay, and the scan's snapshots --------------------
+
+static struct {
+    int64_t S, H, T, n_seqs, n_pend;
+    bool    kda, keep, replay;
+    int     n_rep[4];
+} g_gr;
+
+static struct gk_tensor * build_gdn_replay(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    const int64_t S = g_gr.S, H = g_gr.H, T = g_gr.T, n_seqs = g_gr.n_seqs;
+    const int64_t gw = g_gr.kda ? S : 1;
+
+    in[0] = gk_new_tensor_4d(ctx, GK_TYPE_F32, S, H, T, n_seqs);   // q
+    in[1] = gk_new_tensor_4d(ctx, GK_TYPE_F32, S, H, T, n_seqs);   // k
+    in[2] = gk_new_tensor_4d(ctx, GK_TYPE_F32, S, H, T, n_seqs);   // v
+    in[3] = gk_new_tensor_4d(ctx, GK_TYPE_F32, gw, H, T, n_seqs);  // gate
+    in[4] = gk_new_tensor_4d(ctx, GK_TYPE_F32, 1, H, T, n_seqs);   // beta
+    in[5] = gk_new_tensor_4d(ctx, GK_TYPE_F32, S, S, H, n_seqs);   // state
+    *n_in = 6;
+
+    if (!g_gr.replay) {
+        return gk_gated_delta_net(ctx, in[0], in[1], in[2], in[3], in[4], in[5], 1);
+    }
+
+    in[6] = gk_new_tensor_4d(ctx, GK_TYPE_F32, S, H, g_gr.n_pend, n_seqs);       // pending k
+    in[7] = gk_new_tensor_4d(ctx, GK_TYPE_F32, S, H, g_gr.n_pend, n_seqs);       // pending v
+    in[8] = gk_new_tensor_4d(ctx, GK_TYPE_F32, gw, H, 2 * g_gr.n_pend, n_seqs);  // gates, then betas
+    in[9] = gk_new_tensor_1d(ctx, GK_TYPE_I32, n_seqs);                          // how many are real
+    *n_in = 10;
+
+    return gk_gated_delta_net_ext(ctx, in[0], in[1], in[2], in[3], in[4], in[5],
+                                  in[6], in[7], in[8], in[9], g_gr.keep);
+}
+
+static void fill_gdn_replay(int i, const struct gk_tensor * t, void * values) {
+    const int64_t n = gk_nelements(t);
+    if (i == 1 || i == 6) {
+        // Keys short enough that the rule contracts: with the generic fill a
+        // 128-wide key has a squared norm near 20, each update then multiplies
+        // the state's error by that, and nine tokens of it compares noise.
+        for (int64_t j = 0; j < n; ++j) {
+            ((float *) values)[j] *= 0.15f;
+        }
+    } else if (i == 9) {
+        for (int64_t j = 0; j < n; ++j) {
+            ((int32_t *) values)[j] = g_gr.n_rep[j % 4];
+        }
+    }
+}
+
+static int run_gdn_replay(gk_backend_t gpu, const char * name, int64_t S, int64_t n_seqs,
+                          bool kda, bool replay, bool keep, int rep0, int rep1) {
+    g_gr.S = S; g_gr.H = 2; g_gr.T = 4; g_gr.n_seqs = n_seqs; g_gr.n_pend = 4;
+    g_gr.kda = kda; g_gr.replay = replay; g_gr.keep = keep;
+    g_gr.n_rep[0] = rep0; g_gr.n_rep[1] = rep1; g_gr.n_rep[2] = rep0; g_gr.n_rep[3] = rep1;
+
+    g_fill_hook = fill_gdn_replay;
+    const int r = run_op(gpu, name, build_gdn_replay);
+    g_fill_hook = NULL;
+    return r;
+}
+
+static struct {
+    int64_t K, n_tok, n_seqs;
+    int64_t n_x, n_state;   // elements of the outputs, and of one snapshot
+} g_ss;
+
+static struct gk_tensor * build_ssm_scan_k(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    const int64_t d_state = 8, head_dim = 4, n_head = 4, n_group = 2;
+    const int64_t n_tok = g_ss.n_tok, n_seqs = g_ss.n_seqs;
+
+    in[0] = gk_new_tensor_4d(ctx, GK_TYPE_F32, d_state, head_dim, n_head, n_seqs);
+    in[1] = gk_new_tensor_4d(ctx, GK_TYPE_F32, head_dim, n_head, n_tok, n_seqs);
+    in[2] = gk_new_tensor_3d(ctx, GK_TYPE_F32, n_head, n_tok, n_seqs);
+    in[3] = gk_new_tensor_2d(ctx, GK_TYPE_F32, 1, n_head);   // only Mamba-2 keeps snapshots
+    in[4] = gk_new_tensor_4d(ctx, GK_TYPE_F32, d_state, n_group, n_tok, n_seqs);
+    in[5] = gk_new_tensor_4d(ctx, GK_TYPE_F32, d_state, n_group, n_tok, n_seqs);
+    in[6] = gk_new_tensor_1d(ctx, GK_TYPE_I32, n_seqs);
+    *n_in = 7;
+
+    g_ss.n_x     = head_dim * n_head * n_tok * n_seqs;
+    g_ss.n_state = d_state * head_dim * n_head * n_seqs;
+
+    return gk_ssm_scan(ctx, in[0], in[1], in[2], in[3], in[4], in[5], in[6], g_ss.K);
+}
+
+// A snapshot slot older than the sequence is left as the caller had it, on
+// both sides, so there is nothing there to compare.
+static bool skip_ssm_scan_k(int64_t idx) {
+    if (idx < g_ss.n_x) {
+        return false;
+    }
+    return (idx - g_ss.n_x) / g_ss.n_state >= g_ss.n_tok;
+}
+
+static int run_ssm_scan_k(gk_backend_t gpu, const char * name, int64_t K, int64_t n_tok,
+                          int64_t n_seqs) {
+    g_ss.K = K; g_ss.n_tok = n_tok; g_ss.n_seqs = n_seqs;
+    g_cmp_skip = skip_ssm_scan_k;
+    const int r = run_op(gpu, name, build_ssm_scan_k);
+    g_cmp_skip = NULL;
+    return r;
+}
+
+// ---- DeepSeek V4 hyper-connections ----------------------------------------
+
+static struct {
+    int  which;   // 0 pre, 1 pre gated, 2 post, 3 post without a matrix, 4 comb
+    int  n_iter;
+    bool strided; // the streams as a permuted view rather than a packed tensor
+} g_hc;
+
+static struct gk_tensor * build_dsv4(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    const int64_t n_embd = 96, hc = 4, n_tok = 7;
+
+    switch (g_hc.which) {
+        case 0:
+        case 1: {
+            struct gk_tensor * x;
+            if (g_hc.strided) {
+                // [hc, n_embd, n_tok] in memory, read as [n_embd, hc, n_tok]
+                in[0] = gk_new_tensor_3d(ctx, GK_TYPE_F32, hc, n_embd, n_tok);
+                x = gk_permute(ctx, in[0], 1, 0, 2, 3);
+            } else {
+                in[0] = gk_new_tensor_3d(ctx, GK_TYPE_F32, n_embd, hc, n_tok);
+                x = in[0];
+            }
+            *n_in = 2;
+            if (g_hc.which == 0) {
+                in[1] = gk_new_tensor_2d(ctx, GK_TYPE_F32, hc, n_tok);
+                return gk_dsv4_hc_pre(ctx, x, in[1]);
+            }
+            in[1] = gk_new_tensor_3d(ctx, GK_TYPE_F32, n_embd, hc, n_tok);
+            return gk_dsv4_hc_pre_gated(ctx, x, in[1], 0.37f);
+        }
+        case 2:
+        case 3:
+            in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F32, n_embd, n_tok);
+            in[1] = gk_new_tensor_3d(ctx, GK_TYPE_F32, n_embd, hc, n_tok);
+            in[2] = gk_new_tensor_2d(ctx, GK_TYPE_F32, hc, n_tok);
+            *n_in = 3;
+            if (g_hc.which == 3) {
+                return gk_dsv4_hc_post(ctx, in[0], in[1], in[2], NULL);
+            }
+            in[3] = gk_new_tensor_3d(ctx, GK_TYPE_F32, hc, hc, n_tok);
+            *n_in = 4;
+            return gk_dsv4_hc_post(ctx, in[0], in[1], in[2], in[3]);
+        default:
+            in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F32, (2 + hc) * hc, n_tok);
+            in[1] = gk_new_tensor_1d(ctx, GK_TYPE_F32, 3);
+            in[2] = gk_new_tensor_1d(ctx, GK_TYPE_F32, (2 + hc) * hc);
+            *n_in = 3;
+            return gk_dsv4_hc_comb(ctx, in[0], in[1], in[2], 1e-6f, g_hc.n_iter);
+    }
+}
+
+static int run_dsv4(gk_backend_t gpu, const char * name, int which, int n_iter, bool strided) {
+    g_hc.which = which; g_hc.n_iter = n_iter; g_hc.strided = strided;
+    return run_op(gpu, name, build_dsv4);
+}
+
+// ---- the sparse-attention indexer score pass --------------------------------
+
+static struct {
+    enum gk_type k_type;
+    int64_t n_embd, n_head, n_tok, n_kv, n_stream;
+    bool    mask_bcast; // one mask for every stream
+    bool    inf_mask;   // -inf cells, which the comparison steps over
+} g_lid;
+
+static struct gk_tensor * build_lid(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    in[0] = gk_new_tensor_4d(ctx, GK_TYPE_F32, g_lid.n_embd, g_lid.n_head, g_lid.n_tok, g_lid.n_stream);
+    in[1] = gk_new_tensor_4d(ctx, g_lid.k_type, g_lid.n_embd, 1, g_lid.n_kv, g_lid.n_stream);
+    in[2] = gk_new_tensor_4d(ctx, GK_TYPE_F32, g_lid.n_head, g_lid.n_tok, 1, g_lid.n_stream);
+    in[3] = gk_new_tensor_4d(ctx, GK_TYPE_F16, g_lid.n_kv, g_lid.n_tok, 1,
+                             g_lid.mask_bcast ? 1 : g_lid.n_stream);
+    *n_in = 4;
+    return gk_lightning_indexer(ctx, in[0], in[1], in[2], in[3]);
+}
+
+// every third cell of a mask row is masked out
+static bool lid_cell_masked(int64_t ik, int64_t it) {
+    return (ik + 2 * it) % 3 == 0;
+}
+
+static void lid_fill(int i, const struct gk_tensor * t, void * values) {
+    if (i != 3 || !g_lid.inf_mask) {
+        return;
+    }
+    gk_fp16_t * m = (gk_fp16_t *) values;
+    const int64_t n = gk_nelements(t);
+    for (int64_t j = 0; j < n; ++j) {
+        const int64_t ik = j % g_lid.n_kv;
+        const int64_t it = (j / g_lid.n_kv) % g_lid.n_tok;
+        m[j] = gk_fp32_to_fp16(lid_cell_masked(ik, it) ? -INFINITY : 0.0f);
+    }
+}
+
+static bool lid_skip(int64_t idx) {
+    const int64_t ik = idx % g_lid.n_kv;
+    const int64_t it = (idx / g_lid.n_kv) % g_lid.n_tok;
+    return lid_cell_masked(ik, it);
+}
+
+static int run_lid(gk_backend_t gpu, const char * name, enum gk_type k_type,
+                   int64_t n_embd, int64_t n_head, int64_t n_tok, int64_t n_kv, int64_t n_stream,
+                   bool mask_bcast, bool inf_mask) {
+    g_lid.k_type = k_type;
+    g_lid.n_embd = n_embd; g_lid.n_head = n_head; g_lid.n_tok = n_tok;
+    g_lid.n_kv = n_kv; g_lid.n_stream = n_stream;
+    g_lid.mask_bcast = mask_bcast; g_lid.inf_mask = inf_mask;
+
+    g_fill_hook = lid_fill;
+    g_cmp_skip  = inf_mask ? lid_skip : NULL;
+    const int failures = run_op(gpu, name, build_lid);
+    g_fill_hook = NULL;
+    g_cmp_skip  = NULL;
+    return failures;
+}
+
+// ---- f8_e4m3 as a source ---------------------------------------------------
+
+static struct {
+    int     which;        // 0 gather, 1 cast, 2 matmul, 3 matmul over a strided view
+    int64_t k, rows, cols;
+    bool    all_codes;    // the 256 byte values in order rather than encoded floats
+} g_f8;
+
+static struct gk_tensor * build_f8(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    switch (g_f8.which) {
+        case 0:
+            in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F8_E4M3, g_f8.k, g_f8.rows);
+            in[1] = gk_new_tensor_1d(ctx, GK_TYPE_I32, g_f8.rows);
+            *n_in = 2;
+            return gk_get_rows(ctx, in[0], in[1]);
+        case 1:
+            in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F8_E4M3, g_f8.k, g_f8.rows);
+            *n_in = 1;
+            return gk_cast(ctx, in[0], GK_TYPE_F32);
+        case 2:
+            in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F8_E4M3, g_f8.k, g_f8.rows);
+            in[1] = gk_new_tensor_2d(ctx, GK_TYPE_F32, g_f8.k, g_f8.cols);
+            *n_in = 2;
+            return gk_mul_mat(ctx, in[0], in[1]);
+        default: {
+            // every other row of a table twice as tall: packed along k, strided above it
+            in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F8_E4M3, g_f8.k, 2 * g_f8.rows);
+            in[1] = gk_new_tensor_2d(ctx, GK_TYPE_F32, g_f8.k, g_f8.cols);
+            *n_in = 2;
+            struct gk_tensor * w = gk_view_2d(ctx, in[0], g_f8.k, g_f8.rows, 2 * in[0]->nb[1], 0);
+            return gk_mul_mat(ctx, w, in[1]);
+        }
+    }
+}
+
+static void f8_fill(int i, const struct gk_tensor * t, void * values) {
+    if (i != 0 || !g_f8.all_codes) {
+        return;
+    }
+    const int64_t n = gk_nelements(t);
+    for (int64_t j = 0; j < n; ++j) {
+        ((uint8_t *) values)[j] = (uint8_t) j;
+    }
+}
+
+// 0x7f and 0xff are the format's NaNs, which no bitwise comparison is owed
+static bool f8_skip_nan(int64_t idx) {
+    return (idx & 0x7f) == 0x7f;
+}
+
+static int run_f8(gk_backend_t gpu, const char * name, int which,
+                  int64_t k, int64_t rows, int64_t cols, bool all_codes, float tol) {
+    g_f8.which = which; g_f8.k = k; g_f8.rows = rows; g_f8.cols = cols;
+    g_f8.all_codes = all_codes;
+
+    g_fill_hook = f8_fill;
+    g_cmp_exact = which < 2;
+    g_cmp_skip  = all_codes ? f8_skip_nan : NULL;
+    const int failures = run_op_tol(gpu, name, build_f8, tol);
+    g_fill_hook = NULL;
+    g_cmp_exact = false;
+    g_cmp_skip  = NULL;
+    return failures;
+}
+
+// ---- f8_e4m3 as a destination ----------------------------------------------
+
+static struct {
+    int          which;   // 0 cast, 1 cont of a strided f8 view, 2 set_rows, 3 cast and back
+    enum gk_type stype;
+    int64_t      k, rows, n_src;
+    bool         edges;   // the values where the encoder has a decision to make
+} g_f8w;
+
+static struct gk_tensor * build_f8w(struct gk_ctx * ctx, struct gk_tensor ** in, int * n_in) {
+    switch (g_f8w.which) {
+        case 0:
+            in[0] = gk_new_tensor_2d(ctx, g_f8w.stype, g_f8w.k, g_f8w.rows);
+            *n_in = 1;
+            return gk_cast(ctx, in[0], GK_TYPE_F8_E4M3);
+        case 1:
+            in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F8_E4M3, g_f8w.k, 2 * g_f8w.rows);
+            *n_in = 1;
+            return gk_cont(ctx, gk_view_2d(ctx, in[0], g_f8w.k, g_f8w.rows, 2 * in[0]->nb[1], 0));
+        case 2:
+            in[0] = gk_new_tensor_2d(ctx, GK_TYPE_F8_E4M3, g_f8w.k, g_f8w.rows);
+            in[1] = gk_new_tensor_2d(ctx, g_f8w.stype, g_f8w.k, g_f8w.n_src);
+            in[2] = gk_new_tensor_1d(ctx, GK_TYPE_I32, g_f8w.n_src);
+            *n_in = 3;
+            return gk_set_rows(ctx, in[0], in[1], in[2]);
+        default:
+            in[0] = gk_new_tensor_2d(ctx, g_f8w.stype, g_f8w.k, g_f8w.rows);
+            *n_in = 1;
+            return gk_cast(ctx, gk_cast(ctx, in[0], GK_TYPE_F8_E4M3), GK_TYPE_F32);
+    }
+}
+
+// Zero of both signs, the infinities and a NaN of each sign, the saturation
+// bound and either side of it, the subnormal range and its boundary, and then
+// for every pair of neighbouring codes the midpoint - a tie, which goes to the
+// even code - and the floats just below and above it.
+static void f8w_fill(int i, const struct gk_tensor * t, void * values) {
+    const int64_t n = gk_nelements(t);
+    if (g_f8w.which == 2 && i == 2) {
+        // rows of the cache in no order, none twice
+        for (int64_t j = 0; j < n; ++j) {
+            ((int32_t *) values)[j] = (int32_t) ((j * 7 + 3) % g_f8w.rows);
+        }
+        return;
+    }
+    if (!g_f8w.edges || t->type != GK_TYPE_F32) {
+        return;
+    }
+    float * f = (float *) values;
+    static const float fixed[] = {
+        0.0f, -0.0f, INFINITY, -INFINITY, NAN, -NAN, 448.0f, -448.0f, 447.99f, 448.01f,
+        464.0f, 479.9f, 480.0f, 1e9f, -1e9f, 3.4e38f, 1e-9f, -1e-9f, 1e-40f,
+        0.0009765625f, 0.00097656f, 0.0009766f, 0.015625f, 0.0156249f, 0.0156251f,
+        0.0146484375f, 0.01513671875f, 0.0151367f, 0.0151368f, 1.0f, -1.0f, 1.0625f, 1.9375f, 1.96875f, 1.97f,
+    };
+    const int64_t n_fixed = (int64_t) (sizeof(fixed) / sizeof(fixed[0]));
+    const struct gk_type_traits * tr = gk_get_type_traits(GK_TYPE_F8_E4M3);
+    for (int64_t j = 0; j < n; ++j) {
+        if (j < n_fixed) {
+            f[j] = fixed[j];
+            continue;
+        }
+        const int64_t e    = j - n_fixed;
+        const uint8_t code = (uint8_t) ((e / 6) % 126);
+        const uint8_t pair[2] = { code, (uint8_t) (code + 1) };
+        float v[2];
+        tr->to_float(pair, v, 2);
+        const float mid = 0.5f * (v[0] + v[1]);
+        float out = mid;
+        if (e % 3 == 1) { out = nextafterf(mid, 0.0f); }
+        if (e % 3 == 2) { out = nextafterf(mid, INFINITY); }
+        f[j] = (e % 6) >= 3 ? -out : out;
+    }
+}
+
+static int run_f8w(gk_backend_t gpu, const char * name, int which, enum gk_type stype,
+                   int64_t k, int64_t rows, int64_t n_src, bool edges) {
+    g_f8w.which = which; g_f8w.stype = stype; g_f8w.k = k; g_f8w.rows = rows;
+    g_f8w.n_src = n_src; g_f8w.edges = edges;
+
+    g_fill_hook = f8w_fill;
+    g_cmp_exact = true;
+    const int failures = run_op(gpu, name, build_f8w);
+    g_fill_hook = NULL;
+    g_cmp_exact = false;
+    return failures;
+}
+
+static int run_new_forms(gk_backend_t gpu) {
+    int failures = 0;
+
+    printf("rope: offset, unrounded bounds, inverse:\n");
+    //                                              ne0 n_dims mode               offs back  notrunc yarn  ff
+    failures += run_rope_form(gpu, "notrunc yarn",    64, 64, GK_ROPE_TYPE_NORMAL,  0, false, true,  true,  false);
+    failures += run_rope_form(gpu, "trunc yarn",      64, 64, GK_ROPE_TYPE_NORMAL,  0, false, false, true,  false);
+    failures += run_rope_form(gpu, "offs first",      64, 32, GK_ROPE_TYPE_NORMAL,  2, false, false, false, false);
+    failures += run_rope_form(gpu, "offs mid",        64, 32, GK_ROPE_TYPE_NORMAL, 16, false, false, false, false);
+    failures += run_rope_form(gpu, "offs last",       64, 32, GK_ROPE_TYPE_NORMAL, 32, false, false, false, false);
+    failures += run_rope_form(gpu, "offs all-2",      64, 62, GK_ROPE_TYPE_NORMAL,  2, false, false, false, false);
+    failures += run_rope_form(gpu, "offs neox",       64, 48, GK_ROPE_TYPE_NEOX,    8, false, false, false, false);
+    failures += run_rope_form(gpu, "offs neox last",  64, 48, GK_ROPE_TYPE_NEOX,   16, false, true,  true,  false);
+    failures += run_rope_form(gpu, "offs ff yarn",    64, 32, GK_ROPE_TYPE_NORMAL, 32, false, true,  true,  true);
+    failures += run_rope_form(gpu, "offs mrope",      64, 32, GK_ROPE_TYPE_MROPE,  16, false, false, false, false);
+    failures += run_rope_form(gpu, "offs imrope",     64, 32, GK_ROPE_TYPE_IMROPE, 32, false, true,  true,  false);
+    failures += run_rope_form(gpu, "back",            64, 64, GK_ROPE_TYPE_NORMAL,  0, true,  false, false, false);
+    failures += run_rope_form(gpu, "back partial",    64, 32, GK_ROPE_TYPE_NORMAL,  0, true,  false, false, false);
+    failures += run_rope_form(gpu, "back neox",       64, 64, GK_ROPE_TYPE_NEOX,    0, true,  false, true,  false);
+    failures += run_rope_form(gpu, "back offs",       64, 32, GK_ROPE_TYPE_NORMAL, 32, true,  true,  true,  true);
+    failures += run_rope_form(gpu, "back offs neox",  64, 48, GK_ROPE_TYPE_NEOX,    8, true,  false, false, false);
+    failures += run_rope_form(gpu, "back mrope",      64, 32, GK_ROPE_TYPE_MROPE,  16, true,  false, false, false);
+
+    printf("glu: every clamped form, dispatched by name:\n");
+    failures += run_glu_form(gpu, "clamp split",    GK_GLU_OP_SWIGLU_CLAMP, GK_TYPE_F32, true,  false, 1e-4f);
+    failures += run_glu_form(gpu, "clamp halves",   GK_GLU_OP_SWIGLU_CLAMP, GK_TYPE_F32, false, false, 1e-4f);
+    failures += run_glu_form(gpu, "clamp swapped",  GK_GLU_OP_SWIGLU_CLAMP, GK_TYPE_F32, false, true,  1e-4f);
+    failures += run_glu_form(gpu, "clamp f16",      GK_GLU_OP_SWIGLU_CLAMP, GK_TYPE_F16, true,  false, 2e-3f);
+    failures += run_glu_form(gpu, "oai split",      GK_GLU_OP_SWIGLU_OAI,   GK_TYPE_F32, true,  false, 1e-4f);
+    failures += run_glu_form(gpu, "oai halves",     GK_GLU_OP_SWIGLU_OAI,   GK_TYPE_F32, false, false, 1e-4f);
+    failures += run_glu_form(gpu, "swiglu halves",  GK_GLU_OP_SWIGLU,       GK_TYPE_F32, false, false, 1e-4f);
+    failures += run_glu_form(gpu, "reglu swapped",  GK_GLU_OP_REGLU,        GK_TYPE_F32, false, true,  1e-4f);
+    {
+        // an activation with no arm in the kernel has to be declined, not run
+        // as some other one
+        struct gk_ctx * ctx = gk_init((struct gk_init_params) {
+            .mem_size = 1u << 20, .mem_buffer = NULL, .no_alloc = true,
+        });
+        struct gk_tensor * a = gk_new_tensor_2d(ctx, GK_TYPE_F32, 8, 2);
+        struct gk_tensor * r = gk_glu(ctx, a, GK_GLU_OP_SWIGLU, false);
+        gk_set_op_params_i32(r, 0, (int32_t) GK_GLU_OP_COUNT + 3);
+        const bool declined = !gk_backend_supports_op(gpu, r);
+        printf("  %-14s %s\n", "unknown glu op", declined ? "declined" : "accepted  FAIL");
+        failures += declined ? 0 : 1;
+        gk_free(ctx);
+    }
+
+    printf("ids: mul_id, and empty (-1) slots in add_id and mul_mat_id:\n");
+    //                                       which flag   no_neg all_neg weight       tol
+    failures += run_id_form(gpu, "mul_id row",     0, false, true,  false, GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "mul_id chan",    0, true,  true,  false, GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "mul_id row -1",  0, false, false, false, GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "mul_id chan -1", 0, true,  false, false, GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "mul_id all -1",  0, true,  false, true,  GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "add_id",         1, false, true,  false, GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "add_id -1",      1, false, false, false, GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "add_id all -1",  1, false, false, true,  GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "mmid",           2, false, true,  false, GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "mmid -1",        2, false, false, false, GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "mmid slots -1",  2, true,  false, false, GK_TYPE_F32, 1e-4f);
+    failures += run_id_form(gpu, "mmid f16 -1",    2, true,  false, false, GK_TYPE_F16, 2e-3f);
+    failures += run_id_form(gpu, "mmid q8_0 -1",   2, false, false, false, GK_TYPE_Q8_0, 3e-2f);
+    failures += run_id_form(gpu, "mmid all -1",    2, false, false, true,  GK_TYPE_F32, 1e-4f);
+
+    printf("top_k_mask:\n");
+    //         type          n_kv n_top n_pick n_blk n_extra r1 r2 r3 score  blocks extra
+    tk_set(GK_TYPE_F16,  64,  8,  64, 1, 0,  5, 1, 1, false, false, false);
+    failures += run_top_k_form(gpu, "plain f16");
+    tk_set(GK_TYPE_F32,  64,  8,  64, 1, 0,  5, 1, 1, false, false, false);
+    failures += run_top_k_form(gpu, "plain f32");
+    tk_set(GK_TYPE_F16,  64,  8,  40, 1, 0,  5, 2, 1, true,  false, false);
+    failures += run_top_k_form(gpu, "score");
+    tk_set(GK_TYPE_F16,  70,  6,  20, 4, 0,  7, 1, 1, false, true,  false);
+    failures += run_top_k_form(gpu, "blocks");
+    tk_set(GK_TYPE_F16,  70,  6,  20, 4, 3,  7, 1, 2, true,  true,  true);
+    failures += run_top_k_form(gpu, "score+blk+extra");
+    tk_set(GK_TYPE_F32, 300, 16,  75, 4, 5,  6, 2, 2, true,  true,  true);
+    g_tk.bcast_mask = true;
+    failures += run_top_k_form(gpu, "f32 bcast mask");
+    tk_set(GK_TYPE_F16,  64,  8,  64, 1, 3,  5, 1, 1, false, false, true);
+    failures += run_top_k_form(gpu, "extra only");
+    tk_set(GK_TYPE_F16,  64,  8,  64, 1, 0,  5, 1, 1, false, false, false);
+    g_tk.picks = 1;
+    failures += run_top_k_form(gpu, "no picks");
+    tk_set(GK_TYPE_F16,  70,  6,  20, 4, 0,  7, 1, 1, true,  true,  false);
+    g_tk.picks = 2;
+    failures += run_top_k_form(gpu, "picks past end");
+    tk_set(GK_TYPE_F32,  70,  6,  20, 4, 3,  7, 1, 1, true,  true,  true);
+    g_tk.picks = 1;
+    failures += run_top_k_form(gpu, "extra, no picks");
+
+    printf("fused attention: row lists and an indexed bias:\n");
+    //      n_batch n_head n_head_kv n_stream n_kv n_cols DK  DV  type         rows   bias   sinks
+    fs_set(3, 4, 4, 1,  200,  96, 64, 64, GK_TYPE_F16, true,  false, false);
+    failures += run_fa_sparse(gpu, "rows flat");
+    fs_set(2, 4, 4, 3, 1000, 600, 64, 64, GK_TYPE_F16, true,  false, true);
+    failures += run_fa_sparse(gpu, "rows 3 streams");
+    fs_set(2, 4, 2, 2,  700, 520, 48, 32, GK_TYPE_F32, true,  false, false);
+    failures += run_fa_sparse(gpu, "rows f32 gqa");
+    fs_set(40, 4, 4, 2, 500, 300, 64, 64, GK_TYPE_F16, true,  false, false);
+    failures += run_fa_sparse(gpu, "rows prefill");
+    fs_set(2, 4, 4, 2,  600, 600, 64, 64, GK_TYPE_F16, false, true,  false);
+    failures += run_fa_sparse(gpu, "bias, no rows");
+    fs_set(3, 4, 4, 2,  900, 300, 64, 64, GK_TYPE_F16, true,  true,  true);
+    failures += run_fa_sparse(gpu, "rows + bias");
+    fs_set(2, 8, 8, 2,  900, 700, 64, 64, GK_TYPE_F16, true,  true,  false);
+    g_fs.max_bias = 8.0f; g_fs.softcap = 30.0f;
+    failures += run_fa_sparse(gpu, "rows+bias alibi");
+    fs_set(2, 4, 4, 2,  400, 300, 64, 64, GK_TYPE_F16, true,  false, false);
+    g_fs.dead_stream = true;
+    failures += run_fa_sparse(gpu, "rows dead stream");
+    fs_set(2, 4, 4, 2,  400, 300, 64, 64, GK_TYPE_F16, true,  false, true);
+    g_fs.dead_stream = true;
+    failures += run_fa_sparse(gpu, "dead stream sinks");
+    fs_set(1, 2, 2, 1,  300, 130, 192, 96, GK_TYPE_Q8_0, true, false, false);
+    {
+        g_fill_hook = fill_fa_sparse;
+        failures += run_op_tol(gpu, "rows q8_0 wide", build_fa_sparse, 3e-2f);
+        g_fill_hook = NULL;
+    }
+
+    printf("gated delta net replay, selective scan snapshots:\n");
+    //                                            S  n_seqs kda   replay keep  n_rep
+    failures += run_gdn_replay(gpu, "replay scalar",   32, 1, false, true,  false, 2, 2);
+    failures += run_gdn_replay(gpu, "replay kda 0/all",32, 2, true,  true,  false, 0, 4);
+    failures += run_gdn_replay(gpu, "replay keep",     64, 1, false, true,  true,  3, 3);
+    failures += run_gdn_replay(gpu, "keep kda all/0", 128, 2, true,  true,  true,  4, 0);
+    failures += run_gdn_replay(gpu, "keep 16",         16, 2, false, true,  true,  1, 4);
+    failures += run_gdn_replay(gpu, "odd kda",         48, 2, true,  false, false, 0, 0);
+    failures += run_gdn_replay(gpu, "odd replay",      48, 2, false, true,  false, 1, 3);
+    failures += run_gdn_replay(gpu, "odd keep kda",    48, 2, true,  true,  true,  0, 4);
+    failures += run_gdn_replay(gpu, "odd keep",        48, 1, false, true,  true,  4, 4);
+    failures += run_ssm_scan_k(gpu, "scan K=3",        3, 5, 2);
+    failures += run_ssm_scan_k(gpu, "scan K=nt",       5, 5, 1);
+    failures += run_ssm_scan_k(gpu, "scan K>nt",       4, 2, 2);
+    failures += run_ssm_scan_k(gpu, "scan K>nt=1",     3, 1, 2);
+
+    printf("DeepSeek V4 hyper-connections:\n");
+    failures += run_dsv4(gpu, "hc_pre",          0, 0, false);
+    failures += run_dsv4(gpu, "hc_pre strided",  0, 0, true);
+    failures += run_dsv4(gpu, "hc_pre gated",    1, 0, false);
+    failures += run_dsv4(gpu, "gated strided",   1, 0, true);
+    failures += run_dsv4(gpu, "hc_post",         2, 0, false);
+    failures += run_dsv4(gpu, "hc_post no comb", 3, 0, false);
+    failures += run_dsv4(gpu, "hc_comb 20",      4, 20, false);
+    failures += run_dsv4(gpu, "hc_comb 1",       4, 1, false);
+
+    printf("f8_e4m3 sources:\n");
+    //                                    which    k  rows cols  codes  tol
+    failures += run_f8(gpu, "every code",     0,  256,    2,   0, true,  0.0f);
+    failures += run_f8(gpu, "gather",         0,  300,   17,   0, false, 0.0f);
+    failures += run_f8(gpu, "cast codes",     1,  256,    3,   0, true,  0.0f);
+    failures += run_f8(gpu, "cast",           1,  301,    9,   0, false, 0.0f);
+    failures += run_f8(gpu, "matvec",         2, 1024,  600,   1, false, 1e-4f);
+    failures += run_f8(gpu, "matvec ragged",  2, 1001,   33,   1, false, 1e-4f);
+    failures += run_f8(gpu, "few columns",    2,  384,  200,   3, false, 1e-4f);
+    // 32 columns and up go to the half-precision tile, which rounds the
+    // activations to f16: its tolerance, not the float kernels'
+    failures += run_f8(gpu, "tile",           2,  512,  700,  70, false, 5e-3f);
+    failures += run_f8(gpu, "tile ragged",    2,  250,   37,   9, false, 1e-4f);
+    failures += run_f8(gpu, "tile wide",      2,  768, 1200, 300, false, 5e-3f);
+    failures += run_f8(gpu, "strided rows",   3,  256,   40,   5, false, 1e-4f);
+    failures += run_f8(gpu, "strided tile",   3,  512,  300,  70, false, 1e-4f);
+    failures += run_id_form(gpu, "mm_id f8",        2, false, true,  false, GK_TYPE_F8_E4M3, 1e-4f);
+    failures += run_id_form(gpu, "mm_id f8 slot-1", 2, true,  false, false, GK_TYPE_F8_E4M3, 1e-4f);
+
+    printf("f8_e4m3 destinations:\n");
+    //                                     which  source       k  rows src  edges
+    failures += run_f8w(gpu, "cast edges",     0, GK_TYPE_F32,  64,  16,  0, true);
+    failures += run_f8w(gpu, "cast f32",       0, GK_TYPE_F32, 301,  40,  0, false);
+    failures += run_f8w(gpu, "cast f16",       0, GK_TYPE_F16, 256,  33,  0, false);
+    failures += run_f8w(gpu, "cast bf16",      0, GK_TYPE_BF16, 256, 33,  0, false);
+    failures += run_f8w(gpu, "cont strided",   1, GK_TYPE_F32, 250,  21,  0, false);
+    failures += run_f8w(gpu, "set_rows",       2, GK_TYPE_F32, 192,  64, 23, false);
+    failures += run_f8w(gpu, "set_rows edges", 2, GK_TYPE_F32,  64,  40, 16, true);
+    failures += run_f8w(gpu, "set_rows f16",   2, GK_TYPE_F16, 192,  64, 23, false);
+    failures += run_f8w(gpu, "there and back", 3, GK_TYPE_F32,  64,  16,  0, true);
+
+    printf("lightning indexer:\n");
+    //                                     k type       embd head tok  kv  streams bcast  inf
+    failures += run_lid(gpu, "f32 keys",     GK_TYPE_F32,  64,  4,  5,  37, 1, false, false);
+    failures += run_lid(gpu, "f16 keys",     GK_TYPE_F16,  64,  4,  5,  37, 1, false, false);
+    failures += run_lid(gpu, "bf16 keys",    GK_TYPE_BF16, 64,  4,  5,  37, 1, false, false);
+    failures += run_lid(gpu, "one head",     GK_TYPE_F32, 128,  1,  3, 300, 1, false, false);
+    failures += run_lid(gpu, "one token",    GK_TYPE_F16,  32,  8,  1, 513, 1, false, false);
+    failures += run_lid(gpu, "streams",      GK_TYPE_F32,  48,  4,  6,  70, 3, false, false);
+    failures += run_lid(gpu, "streams bcast", GK_TYPE_F16, 48,  4,  6,  70, 3, true,  false);
+    failures += run_lid(gpu, "-inf mask",    GK_TYPE_F32,  64,  4,  7, 100, 2, false, true);
+    failures += run_lid(gpu, "wide",         GK_TYPE_F16, 128,  8, 64, 2048, 1, false, true);
+
+    printf("internal ops:\n");
+    failures += run_op(gpu, "saxpy", build_saxpy);
+    //         type          n_kv n_top n_pick n_blk n_extra r1 r2 r3 score  blocks extra
+    tk_set(GK_TYPE_I32, 70, 6, 20, 4, 3, 7, 1, 2, true, true, true);
+    g_tk.rows_op = true; g_tk.n_res = 6 * 4 + 3 + 5;
+    failures += run_top_k_form(gpu, "rows list");
+    tk_set(GK_TYPE_F16, 70, 6, 20, 4, 3, 7, 1, 2, true, true, true);
+    g_tk.rows_op = true; g_tk.n_res = 6 * 4 + 3 + 5;
+    failures += run_top_k_form(gpu, "rows mask f16");
+    tk_set(GK_TYPE_F32, 70, 6, 20, 4, 3, 7, 1, 1, true, true, true);
+    g_tk.rows_op = true; g_tk.n_res = 6 * 4 + 3;
+    failures += run_top_k_form(gpu, "rows mask f32");
+    tk_set(GK_TYPE_I32, 64, 8, 64, 1, 0, 5, 1, 1, false, false, false);
+    g_tk.rows_op = true; g_tk.n_res = 16;
+    failures += run_top_k_form(gpu, "rows bare");
+    tk_set(GK_TYPE_I32, 70, 6, 20, 4, 3, 7, 1, 1, true, true, true);
+    g_tk.rows_op = true; g_tk.n_res = 40; g_tk.picks = 1;
+    failures += run_top_k_form(gpu, "rows no picks");
+    tk_set(GK_TYPE_I32, 300, 16, 75, 4, 5, 19, 1, 2, true, true, true);
+    g_tk.rows_op = true; g_tk.n_group = 8; g_tk.n_res = 75 * 4 + 8 * 5 + 24;
+    failures += run_top_k_form(gpu, "grouped list");
+    tk_set(GK_TYPE_F16, 300, 16, 75, 4, 5, 19, 1, 2, true, true, true);
+    g_tk.rows_op = true; g_tk.n_group = 8; g_tk.n_res = 75 * 4 + 8 * 5 + 24;
+    failures += run_top_k_form(gpu, "grouped mask");
+    tk_set(GK_TYPE_F32, 300, 4, 75, 4, 5, 16, 2, 1, true, true, true);
+    g_tk.rows_op = true; g_tk.n_group = 8; g_tk.n_res = 8 * 4 * 4 + 8 * 5;
+    failures += run_top_k_form(gpu, "grouped f32");
+    tk_set(GK_TYPE_I32, 300, 16, 75, 4, 5, 19, 1, 1, true, true, true);
+    g_tk.rows_op = true; g_tk.n_group = 32; g_tk.n_res = 75 * 4 + 32 * 5;
+    failures += run_top_k_form(gpu, "grouped 32");
+    tk_set(GK_TYPE_I32, 300, 16, 75, 4, 5, 19, 1, 1, true, true, true);
+    g_tk.rows_op = true; g_tk.n_group = 8; g_tk.n_res = 75 * 4 + 8 * 5; g_tk.picks = 1;
+    failures += run_top_k_form(gpu, "grouped no pick");
+    tk_set(GK_TYPE_I32, 64, 8, 64, 1, 0, 10, 1, 1, false, false, false);
+    g_tk.rows_op = true; g_tk.n_group = 4; g_tk.n_res = 40;
+    failures += run_top_k_form(gpu, "grouped bare");
+
+    return failures;
+}
+
 int main(void) {
     gk_device_t device = gk_device_by_type(GK_DEVICE_TYPE_GPU);
     if (device == NULL) {
@@ -2772,6 +3948,9 @@ int main(void) {
     if (gpu == NULL) {
         fprintf(stderr, "failed to initialize backend for %s\n", gk_device_name(device));
         return 1;
+    }
+    if (getenv("GK_TEST_F8_BENCH") != NULL) {
+        return bench_f8(gpu);
     }
     if (getenv("GK_TEST_H2D") != NULL) {
         return bench_h2d(gpu);
@@ -3048,6 +4227,17 @@ int main(void) {
     failures += run_op_tol(gpu, "mma f16 permut", build_mma_f16_permuted, 5e-3f);
     failures += run_op_tol(gpu, "mma f16 oddk",   build_mma_f16_oddk,     5e-3f);
     failures += run_op_tol(gpu, "mma f16 oddk8",  build_mma_f16_oddk8,    5e-3f);
+    // f8_e4m3 weights through the same tile: aligned rows, every row phase
+    // (k not a multiple of 4 or 8), a ragged tail, the narrow instantiation,
+    // f16 activations, and rows the stage has to walk by stride
+    failures += run_mma_f8(gpu, "mma f8",          256, 2600,  140, GK_TYPE_F32, false);
+    failures += run_mma_f8(gpu, "mma f8 k16",     1376,  700,  140, GK_TYPE_F32, false);
+    failures += run_mma_f8(gpu, "mma f8 oddk4",   1364,  700,  140, GK_TYPE_F32, false);
+    failures += run_mma_f8(gpu, "mma f8 oddk",    1370,  700,  140, GK_TYPE_F32, false);
+    failures += run_mma_f8(gpu, "mma f8 oddk1",   1371,  700,  140, GK_TYPE_F32, false);
+    failures += run_mma_f8(gpu, "mma f8 narrow",   256,  100, 1400, GK_TYPE_F32, false);
+    failures += run_mma_f8(gpu, "mma f8 b f16",    288, 2600,  140, GK_TYPE_F16, false);
+    failures += run_mma_f8(gpu, "mma f8 strided",  256, 1300,  140, GK_TYPE_F32, true);
 
     // The batch fold, on every kind of kernel it can hand the folded GEMM to.
     failures += run_op_tol(gpu, "mm fold nvfp4",  build_mm_fold_nvfp4,    6e-1f);
@@ -3326,6 +4516,8 @@ int main(void) {
         // a real vocabulary row, which is the shape the sampler argsorts
         failures += run_argsort(gpu, "vocab 262144",  262144, 1, GK_SORT_ORDER_DESC, TK_DISTINCT);
     }
+
+    failures += run_new_forms(gpu);
 
     printf("composite graphs:\n");
     failures += run_aq_claim(gpu);

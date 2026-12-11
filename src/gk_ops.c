@@ -275,6 +275,15 @@ struct gk_tensor * gk_swiglu_oai(struct gk_ctx * ctx, struct gk_tensor * a,
     return result;
 }
 
+struct gk_tensor * gk_swiglu_clamp(struct gk_ctx * ctx, struct gk_tensor * a,
+                                   struct gk_tensor * b, float limit) {
+    struct gk_tensor * result = gk_glu_impl(ctx, a, b, GK_GLU_OP_SWIGLU_CLAMP, false);
+
+    gk_set_op_params_f32(result, 3, limit);
+
+    return result;
+}
+
 // --------------------------------------------------------------------------
 // scale and clamp
 // --------------------------------------------------------------------------
@@ -425,6 +434,77 @@ struct gk_tensor * gk_mul_mat_id(
 
     result->op     = GK_OP_MUL_MAT_ID;
     result->src[0] = as;
+    result->src[1] = b;
+    result->src[2] = ids;
+
+    return result;
+}
+
+// Where each op keeps its precision fields. A matmul has the accumulator in
+// slot 0, the structural hint in slot 1 and its operands' from slot 2 on, of
+// which only src[1] - the activations - is ever narrowed; attention has three
+// floats first and the accumulator after them.
+bool gk_prec_set_acc(struct gk_tensor * a, enum gk_prec prec) {
+    switch (a->op) {
+        case GK_OP_MUL_MAT:
+        case GK_OP_MUL_MAT_ID:
+            gk_set_op_params_i32(a, 0, (int32_t) prec);
+            return true;
+        case GK_OP_FLASH_ATTN_EXT:
+            gk_set_op_params_i32(a, 3, (int32_t) prec);
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool gk_prec_set_src(struct gk_tensor * a, enum gk_prec prec, int idx) {
+    GK_ASSERT(idx >= 0 && idx < GK_MAX_SRC);
+
+    if ((a->op != GK_OP_MUL_MAT && a->op != GK_OP_MUL_MAT_ID) || idx != 1) {
+        return false;
+    }
+
+    gk_set_op_params_i32(a, 2 + idx, (int32_t) prec);
+    return true;
+}
+
+enum gk_prec gk_prec_get_acc(const struct gk_tensor * a) {
+    switch (a->op) {
+        case GK_OP_MUL_MAT:
+        case GK_OP_MUL_MAT_ID:
+            return (enum gk_prec) gk_get_op_params_i32(a, 0);
+        case GK_OP_FLASH_ATTN_EXT:
+            return (enum gk_prec) gk_get_op_params_i32(a, 3);
+        default:
+            return GK_PREC_UNDEFINED;
+    }
+}
+
+enum gk_prec gk_prec_get_src(const struct gk_tensor * a, int idx) {
+    GK_ASSERT(idx >= 0 && idx < GK_MAX_SRC);
+
+    if ((a->op != GK_OP_MUL_MAT && a->op != GK_OP_MUL_MAT_ID) || idx != 1) {
+        return GK_PREC_UNDEFINED;
+    }
+
+    return (enum gk_prec) gk_get_op_params_i32(a, 2 + idx);
+}
+
+struct gk_tensor * gk_mul_id(struct gk_ctx * ctx, struct gk_tensor * a,
+                             struct gk_tensor * b, struct gk_tensor * ids) {
+    GK_ASSERT(a->type == GK_TYPE_F32 && b->type == GK_TYPE_F32);
+    GK_ASSERT(b->ne[0] == a->ne[0] || b->ne[0] == 1);
+    GK_ASSERT(b->ne[2] == 1 && b->ne[3] == 1);
+    GK_ASSERT(a->ne[1] == ids->ne[0]);
+    GK_ASSERT(a->ne[2] == ids->ne[1]);
+    GK_ASSERT(a->ne[3] == 1);
+    GK_ASSERT(ids->type == GK_TYPE_I32);
+
+    struct gk_tensor * result = gk_dup_tensor(ctx, a);
+
+    result->op     = GK_OP_MUL_ID;
+    result->src[0] = a;
     result->src[1] = b;
     result->src[2] = ids;
 
@@ -816,14 +896,26 @@ void gk_soft_max_add_sinks(struct gk_tensor * a, struct gk_tensor * sinks) {
 // fused attention
 // --------------------------------------------------------------------------
 
-struct gk_tensor * gk_flash_attn_ext(struct gk_ctx * ctx,
+static struct gk_tensor * gk_flash_attn_ext_impl(struct gk_ctx * ctx,
                                      struct gk_tensor * q, struct gk_tensor * k,
                                      struct gk_tensor * v, struct gk_tensor * mask,
+                                     struct gk_tensor * kv_rows,
                                      float scale, float max_bias, float logit_softcap) {
     GK_ASSERT(gk_can_mul_mat(k, q));
-    GK_ASSERT(q->ne[3] == k->ne[3]);
-    GK_ASSERT(q->ne[3] == v->ne[3]);
     GK_ASSERT(k->ne[1] == v->ne[1]); // one V row per K row
+
+    if (kv_rows != NULL) {
+        // K and V are one stream every query stream reads; kv_rows says which
+        // of its rows each mask column of each stream stands for
+        GK_ASSERT(mask != NULL && mask->ne[0] == kv_rows->ne[0]);
+        GK_ASSERT(kv_rows->type == GK_TYPE_I32 && gk_is_contiguous(kv_rows));
+        GK_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
+        GK_ASSERT(k->ne[3] == 1);
+        GK_ASSERT(v->ne[3] == 1);
+    } else {
+        GK_ASSERT(q->ne[3] == k->ne[3]);
+        GK_ASSERT(q->ne[3] == v->ne[3]);
+    }
 
     if (mask != NULL) {
         GK_ASSERT(mask->type == GK_TYPE_F16);
@@ -849,8 +941,81 @@ struct gk_tensor * gk_flash_attn_ext(struct gk_ctx * ctx,
     result->src[1] = k;
     result->src[2] = v;
     result->src[3] = mask;
+    result->src[5] = kv_rows;
 
     return result;
+}
+
+struct gk_tensor * gk_flash_attn_ext(struct gk_ctx * ctx,
+                                     struct gk_tensor * q, struct gk_tensor * k,
+                                     struct gk_tensor * v, struct gk_tensor * mask,
+                                     float scale, float max_bias, float logit_softcap) {
+    return gk_flash_attn_ext_impl(ctx, q, k, v, mask, NULL, scale, max_bias, logit_softcap);
+}
+
+struct gk_tensor * gk_flash_attn_ext_rows(struct gk_ctx * ctx,
+                                     struct gk_tensor * q, struct gk_tensor * k,
+                                     struct gk_tensor * v, struct gk_tensor * mask,
+                                     struct gk_tensor * kv_rows,
+                                     float scale, float max_bias, float logit_softcap) {
+    return gk_flash_attn_ext_impl(ctx, q, k, v, mask, kv_rows, scale, max_bias, logit_softcap);
+}
+
+void gk_flash_attn_ext_set_n_kv_max(struct gk_tensor * a, int32_t n_kv_max) {
+    GK_ASSERT(a->op == GK_OP_FLASH_ATTN_EXT);
+    GK_ASSERT(n_kv_max >= 0);
+    gk_set_op_params_i32(a, 4, n_kv_max);
+}
+
+void gk_flash_attn_ext_set_sinks(struct gk_tensor * a, struct gk_tensor * sinks) {
+    if (sinks == NULL) {
+        a->src[4] = NULL;
+        return;
+    }
+
+    GK_ASSERT(a->op == GK_OP_FLASH_ATTN_EXT);
+    GK_ASSERT(a->src[0]->ne[2] == sinks->ne[0]);
+    GK_ASSERT(sinks->type == GK_TYPE_F32);
+
+    a->src[4] = sinks;
+}
+
+// The shapes the bias has to agree with are all on the node already, which is
+// why this is a setter and not one more builder argument.
+void gk_flash_attn_ext_set_bias(struct gk_tensor * a, struct gk_tensor * bias,
+                                struct gk_tensor * bias_idxs) {
+    GK_ASSERT(a->op == GK_OP_FLASH_ATTN_EXT);
+
+    if (bias == NULL) {
+        GK_ASSERT(bias_idxs == NULL);
+        a->src[6] = NULL;
+        a->src[7] = NULL;
+        return;
+    }
+
+    const struct gk_tensor * q    = a->src[0];
+    const struct gk_tensor * k    = a->src[1];
+    const struct gk_tensor * mask = a->src[3];
+    const struct gk_tensor * rows = a->src[5];
+
+    // a dense [n_kv, n_batch, n_head, n_stream] bias has no kernel anywhere
+    GK_ASSERT(bias_idxs != NULL);
+
+    GK_ASSERT(mask != NULL);
+    GK_ASSERT(mask->ne[0] == (rows != NULL ? rows->ne[0] : k->ne[1]));
+    GK_ASSERT(mask->ne[1] == q->ne[1]);
+    GK_ASSERT(mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);
+
+    GK_ASSERT(bias->type == GK_TYPE_F32 && gk_is_contiguous(bias));
+    GK_ASSERT(bias->ne[0] > 0 && bias->ne[1] == q->ne[2] && bias->ne[3] == 1);
+    GK_ASSERT(bias->ne[2] == q->ne[1] * q->ne[3]);
+
+    GK_ASSERT(bias_idxs->type == GK_TYPE_I32 && gk_is_contiguous(bias_idxs));
+    GK_ASSERT(bias_idxs->ne[2] == 1 && bias_idxs->ne[3] == 1);
+    GK_ASSERT(bias_idxs->ne[0] == mask->ne[0] && bias_idxs->ne[1] == bias->ne[2]);
+
+    a->src[6] = bias;
+    a->src[7] = bias_idxs;
 }
 
 void gk_flash_attn_ext_set_prec(struct gk_tensor * a, enum gk_prec prec) {
@@ -958,6 +1123,24 @@ static struct gk_tensor * gk_rope_impl(
     return result;
 }
 
+struct gk_tensor * gk_rope_set_offset(struct gk_tensor * a, int n_offs) {
+    GK_ASSERT(a->op == GK_OP_ROPE || a->op == GK_OP_ROPE_BACK);
+    GK_ASSERT(n_offs >= 0);
+    GK_ASSERT(gk_get_op_params_i32(a, 2) != GK_ROPE_TYPE_VISION);
+
+    gk_set_op_params_i32(a, 15, n_offs);
+    return a;
+}
+
+// Stored inverted, so that a node which never heard of the setting reads as
+// the default.
+struct gk_tensor * gk_rope_set_truncate(struct gk_tensor * a, bool truncate) {
+    GK_ASSERT(a->op == GK_OP_ROPE || a->op == GK_OP_ROPE_BACK);
+
+    gk_set_op_params_i32(a, 3, truncate ? 0 : 1);
+    return a;
+}
+
 struct gk_tensor * gk_rope_ext(
         struct gk_ctx * ctx,
         struct gk_tensor * a, struct gk_tensor * b, struct gk_tensor * c,
@@ -976,6 +1159,30 @@ struct gk_tensor * gk_rope_multi(
         float attn_factor, float beta_fast, float beta_slow) {
     return gk_rope_impl(ctx, a, b, c, n_dims, sections, mode, n_ctx_orig,
                         freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+}
+
+struct gk_tensor * gk_rope_ext_back(
+        struct gk_ctx * ctx,
+        struct gk_tensor * a, struct gk_tensor * b, struct gk_tensor * c,
+        int n_dims, int mode, int n_ctx_orig,
+        float freq_base, float freq_scale, float ext_factor,
+        float attn_factor, float beta_fast, float beta_slow) {
+    struct gk_tensor * result = gk_rope_ext(ctx, a, b, c, n_dims, mode, n_ctx_orig,
+            freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+    result->op = GK_OP_ROPE_BACK;
+    return result;
+}
+
+struct gk_tensor * gk_rope_multi_back(
+        struct gk_ctx * ctx,
+        struct gk_tensor * a, struct gk_tensor * b, struct gk_tensor * c,
+        int n_dims, int sections[GK_MROPE_SECTIONS], int mode, int n_ctx_orig,
+        float freq_base, float freq_scale, float ext_factor,
+        float attn_factor, float beta_fast, float beta_slow) {
+    struct gk_tensor * result = gk_rope_multi(ctx, a, b, c, n_dims, sections, mode, n_ctx_orig,
+            freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+    result->op = GK_OP_ROPE_BACK;
+    return result;
 }
 
 struct gk_tensor * gk_rope(struct gk_ctx * ctx, struct gk_tensor * a,
@@ -1801,7 +2008,7 @@ struct gk_tensor * gk_ssm_conv(struct gk_ctx * ctx, struct gk_tensor * sx, struc
 struct gk_tensor * gk_ssm_scan(struct gk_ctx * ctx, struct gk_tensor * s, struct gk_tensor * x,
                                struct gk_tensor * dt, struct gk_tensor * A,
                                struct gk_tensor * B, struct gk_tensor * C,
-                               struct gk_tensor * ids) {
+                               struct gk_tensor * ids, int64_t K) {
     GK_ASSERT(gk_is_contiguous(s));
     GK_ASSERT(gk_is_contiguous(dt));
     GK_ASSERT(gk_is_contiguous(A));
@@ -1824,9 +2031,16 @@ struct gk_tensor * gk_ssm_scan(struct gk_ctx * ctx, struct gk_tensor * s, struct
     GK_ASSERT(A->ne[1] == n_head);
     GK_ASSERT(A->ne[0] == 1 || A->ne[0] == d_state);
 
-    // the per-token outputs, then the final states, in one flat result
+    // K state snapshots, most recent first; only the Mamba-2 path keeps more
+    // than the final one
+    GK_ASSERT(K >= 1);
+    GK_ASSERT(K == 1 || A->ne[0] == 1);
+
+    // the per-token outputs, then the states, in one flat result
     struct gk_tensor * result = gk_new_tensor_1d(ctx, GK_TYPE_F32,
-            gk_nelements(x) + s->ne[0] * s->ne[1] * s->ne[2] * ids->ne[0]);
+            gk_nelements(x) + K * s->ne[0] * s->ne[1] * s->ne[2] * ids->ne[0]);
+
+    gk_set_op_params_i32(result, 0, (int32_t) K);
 
     result->op     = GK_OP_SSM_SCAN;
     result->src[0] = s;
@@ -1919,10 +2133,13 @@ struct gk_tensor * gk_gated_linear_attn(struct gk_ctx * ctx, struct gk_tensor * 
     return result;
 }
 
-struct gk_tensor * gk_gated_delta_net(struct gk_ctx * ctx, struct gk_tensor * q,
+static struct gk_tensor * gk_gated_delta_net_impl(struct gk_ctx * ctx, struct gk_tensor * q,
                                       struct gk_tensor * k, struct gk_tensor * v,
                                       struct gk_tensor * g, struct gk_tensor * beta,
-                                      struct gk_tensor * state, int64_t K) {
+                                      struct gk_tensor * state,
+                                      struct gk_tensor * pend_k, struct gk_tensor * pend_v,
+                                      struct gk_tensor * pend_gb, struct gk_tensor * n_rep,
+                                      int64_t K, bool keep) {
     GK_ASSERT(gk_is_contiguous(g) && gk_is_contiguous(beta) && gk_is_contiguous(state));
     GK_ASSERT(q->type == GK_TYPE_F32 && k->type == GK_TYPE_F32 && v->type == GK_TYPE_F32);
     GK_ASSERT(g->type == GK_TYPE_F32 && beta->type == GK_TYPE_F32 && state->type == GK_TYPE_F32);
@@ -1951,7 +2168,55 @@ struct gk_tensor * gk_gated_delta_net(struct gk_ctx * ctx, struct gk_tensor * q,
     result->src[4] = beta;
     result->src[5] = state;
 
+    const bool replay = pend_k != NULL;
+    GK_ASSERT((pend_v != NULL) == replay && (pend_gb != NULL) == replay && (n_rep != NULL) == replay);
+    GK_ASSERT(replay || !keep);
+
+    if (replay) {
+        const int64_t n_pend = pend_k->ne[2];
+
+        GK_ASSERT(K == 1);
+        GK_ASSERT(pend_k->type == GK_TYPE_F32 && pend_v->type == GK_TYPE_F32 &&
+                  pend_gb->type == GK_TYPE_F32);
+        GK_ASSERT(n_rep->type == GK_TYPE_I32);
+        GK_ASSERT(pend_k->nb[0] == sizeof(float) && pend_v->nb[0] == sizeof(float) &&
+                  pend_gb->nb[0] == sizeof(float));
+        GK_ASSERT(pend_k->ne[0] == k->ne[0] && pend_k->ne[1] == k->ne[1] && pend_k->ne[3] == n_seqs);
+        GK_ASSERT(pend_v->ne[0] == S_v && pend_v->ne[1] == H &&
+                  pend_v->ne[2] == n_pend && pend_v->ne[3] == n_seqs);
+        GK_ASSERT(pend_gb->ne[0] == g->ne[0] && pend_gb->ne[1] == H &&
+                  pend_gb->ne[2] == 2 * n_pend && pend_gb->ne[3] == n_seqs);
+        GK_ASSERT(gk_is_contiguous(n_rep) && gk_nelements(n_rep) == n_seqs);
+
+        gk_set_op_params_i32(result, 1, (int32_t) n_pend);
+        gk_set_op_params_i32(result, 2, keep ? 1 : 0);
+
+        result->src[6] = pend_k;
+        result->src[7] = pend_v;
+        result->src[8] = pend_gb;
+        result->src[9] = n_rep;
+    }
+
     return result;
+}
+
+struct gk_tensor * gk_gated_delta_net(struct gk_ctx * ctx, struct gk_tensor * q,
+                                      struct gk_tensor * k, struct gk_tensor * v,
+                                      struct gk_tensor * g, struct gk_tensor * beta,
+                                      struct gk_tensor * state, int64_t K) {
+    return gk_gated_delta_net_impl(ctx, q, k, v, g, beta, state,
+                                   NULL, NULL, NULL, NULL, K, false);
+}
+
+struct gk_tensor * gk_gated_delta_net_ext(struct gk_ctx * ctx, struct gk_tensor * q,
+                                      struct gk_tensor * k, struct gk_tensor * v,
+                                      struct gk_tensor * g, struct gk_tensor * beta,
+                                      struct gk_tensor * state,
+                                      struct gk_tensor * pend_k, struct gk_tensor * pend_v,
+                                      struct gk_tensor * pend_gb, struct gk_tensor * n_rep,
+                                      bool keep) {
+    return gk_gated_delta_net_impl(ctx, q, k, v, g, beta, state,
+                                   pend_k, pend_v, pend_gb, n_rep, 1, keep);
 }
 
 struct gk_tensor * gk_solve_tri(struct gk_ctx * ctx, struct gk_tensor * a, struct gk_tensor * b,
@@ -2028,13 +2293,26 @@ struct gk_tensor * gk_dsv4_hc_comb(struct gk_ctx * ctx, struct gk_tensor * mixes
     return result;
 }
 
-struct gk_tensor * gk_dsv4_hc_pre(struct gk_ctx * ctx, struct gk_tensor * x,
-                                  struct gk_tensor * weights) {
+// Slot 0 is the scale and slot 1 says which of the two shapes src[1] has: one
+// weight per stream per token, or a gate per element.
+static struct gk_tensor * gk_dsv4_hc_pre_impl(struct gk_ctx * ctx, struct gk_tensor * x,
+                                  struct gk_tensor * weights, float scale, bool gated) {
     GK_ASSERT(x->type == GK_TYPE_F32 && weights->type == GK_TYPE_F32);
-    GK_ASSERT(weights->ne[0] == x->ne[1]);
-    GK_ASSERT(weights->ne[1] == x->ne[2]);
+    GK_ASSERT(x->ne[1] > 0 && x->ne[3] == 1);
+
+    if (gated) {
+        GK_ASSERT(weights->ne[0] == x->ne[0]);
+        GK_ASSERT(weights->ne[1] == x->ne[1]);
+        GK_ASSERT(weights->ne[2] == x->ne[2]);
+    } else {
+        GK_ASSERT(weights->ne[0] == x->ne[1]);
+        GK_ASSERT(weights->ne[1] == x->ne[2]);
+    }
 
     struct gk_tensor * result = gk_new_tensor_2d(ctx, GK_TYPE_F32, x->ne[0], x->ne[2]);
+
+    gk_set_op_params_f32(result, 0, scale);
+    gk_set_op_params_i32(result, 1, gated ? 1 : 0);
 
     result->op     = GK_OP_DSV4_HC_PRE;
     result->src[0] = x;
@@ -2043,17 +2321,29 @@ struct gk_tensor * gk_dsv4_hc_pre(struct gk_ctx * ctx, struct gk_tensor * x,
     return result;
 }
 
+struct gk_tensor * gk_dsv4_hc_pre(struct gk_ctx * ctx, struct gk_tensor * x,
+                                  struct gk_tensor * weights) {
+    return gk_dsv4_hc_pre_impl(ctx, x, weights, 1.0f, false);
+}
+
+struct gk_tensor * gk_dsv4_hc_pre_gated(struct gk_ctx * ctx, struct gk_tensor * x,
+                                  struct gk_tensor * gate, float scale) {
+    return gk_dsv4_hc_pre_impl(ctx, x, gate, scale, true);
+}
+
 struct gk_tensor * gk_dsv4_hc_post(struct gk_ctx * ctx, struct gk_tensor * x,
                                    struct gk_tensor * residual, struct gk_tensor * post,
                                    struct gk_tensor * comb) {
     GK_ASSERT(x->type == GK_TYPE_F32 && residual->type == GK_TYPE_F32);
-    GK_ASSERT(post->type == GK_TYPE_F32 && comb->type == GK_TYPE_F32);
+    GK_ASSERT(post->type == GK_TYPE_F32);
+    GK_ASSERT(comb == NULL || comb->type == GK_TYPE_F32);
 
     const int64_t hc = residual->ne[1];
     GK_ASSERT(residual->ne[0] == x->ne[0]);
     GK_ASSERT(residual->ne[2] == x->ne[1]);
     GK_ASSERT(post->ne[0] == hc && post->ne[1] == x->ne[1]);
-    GK_ASSERT(comb->ne[0] == hc && comb->ne[1] == hc && comb->ne[2] == x->ne[1]);
+    GK_ASSERT(comb == NULL ||
+              (comb->ne[0] == hc && comb->ne[1] == hc && comb->ne[2] == x->ne[1]));
 
     struct gk_tensor * result = gk_new_tensor_3d(ctx, GK_TYPE_F32, x->ne[0], hc, x->ne[1]);
 
@@ -2062,6 +2352,46 @@ struct gk_tensor * gk_dsv4_hc_post(struct gk_ctx * ctx, struct gk_tensor * x,
     result->src[1] = residual;
     result->src[2] = post;
     result->src[3] = comb;
+
+    return result;
+}
+
+struct gk_tensor * gk_top_k_mask(struct gk_ctx * ctx, struct gk_tensor * mask,
+                                 struct gk_tensor * top_k, struct gk_tensor * score,
+                                 struct gk_tensor * blocks, struct gk_tensor * extra) {
+    GK_ASSERT(mask->type == GK_TYPE_F16 || mask->type == GK_TYPE_F32);
+    GK_ASSERT(mask->nb[0] == gk_type_size(mask->type));
+    GK_ASSERT(top_k->type == GK_TYPE_I32);
+    GK_ASSERT(top_k->ne[1] % mask->ne[1] == 0 && top_k->ne[2] % mask->ne[2] == 0 &&
+              top_k->ne[3] % mask->ne[3] == 0);
+
+    if (score != NULL) {
+        GK_ASSERT(score->type == GK_TYPE_F32);
+        GK_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] &&
+                  score->ne[3] == top_k->ne[3]);
+    }
+
+    if (blocks != NULL) {
+        GK_ASSERT(blocks->type == GK_TYPE_I32);
+        GK_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
+        GK_ASSERT(score == NULL || blocks->ne[1] == score->ne[0]);
+    }
+
+    if (extra != NULL) {
+        GK_ASSERT(extra->type == GK_TYPE_I32);
+        GK_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] &&
+                  extra->ne[3] == top_k->ne[3]);
+    }
+
+    struct gk_tensor * result = gk_new_tensor_4d(ctx, mask->type, mask->ne[0],
+                                                 top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+
+    result->op     = GK_OP_TOP_K_MASK;
+    result->src[0] = mask;
+    result->src[1] = top_k;
+    result->src[2] = score;
+    result->src[3] = blocks;
+    result->src[4] = extra;
 
     return result;
 }

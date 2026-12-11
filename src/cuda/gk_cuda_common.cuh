@@ -82,6 +82,7 @@ static __device__ __forceinline__ float gk_cu_get(const gk_tview & t,
         case GKT_F32:  return *(const float *)    (row + i0 * t.nb[0]);
         case GKT_F16:  return __half2float(*(const __half *) (row + i0 * t.nb[0]));
         case GKT_BF16: return gk_cu_bf2f(*(const uint16_t *) (row + i0 * t.nb[0]));
+        case GKT_F8_E4M3: return gk_cu_f8e4m3(*(const uint8_t *) (row + i0 * t.nb[0]));
         case GKT_I32:  return (float) *(const int32_t *) (row + i0 * t.nb[0]);
         case GKT_I64:  return (float) *(const int64_t *) (row + i0 * t.nb[0]);
         default:       return gk_cu_row_elem(row, t.type, i0);
@@ -102,6 +103,7 @@ static __device__ __forceinline__ float gk_cu_get_t(const gk_tview & t,
     if (TYPE == GKT_F32)  { return *(const float *)    (row + i0 * t.nb[0]); }
     if (TYPE == GKT_F16)  { return __half2float(*(const __half *) (row + i0 * t.nb[0])); }
     if (TYPE == GKT_BF16) { return gk_cu_bf2f(*(const uint16_t *) (row + i0 * t.nb[0])); }
+    if (TYPE == GKT_F8_E4M3) { return gk_cu_f8e4m3(*(const uint8_t *) (row + i0 * t.nb[0])); }
     if (TYPE == GKT_I32)  { return (float) *(const int32_t *) (row + i0 * t.nb[0]); }
     if (TYPE == GKT_I64)  { return (float) *(const int64_t *) (row + i0 * t.nb[0]); }
 
@@ -117,6 +119,7 @@ static __device__ __forceinline__ float gk_cu_get_mut(const gk_tview_mut & t,
     switch (t.type) {
         case GKT_F16:  return __half2float(*(const __half *) p);
         case GKT_BF16: return gk_cu_bf2f(*(const uint16_t *) p);
+        case GKT_F8_E4M3: return gk_cu_f8e4m3(*(const uint8_t *) p);
         default:       return *(const float *) p;
     }
 }
@@ -139,6 +142,7 @@ static __device__ __forceinline__ void gk_cu_set(const gk_tview_mut & t,
             break;
         }
         case GKT_I32:  *(int32_t *) p = (int32_t) v; break;
+        case GKT_F8_E4M3: *(uint8_t *) p = gk_cu_f2f8e4m3(v); break;
         default: break; // filtered by supports_op
     }
 }

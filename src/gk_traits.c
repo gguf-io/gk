@@ -21,6 +21,8 @@ _Static_assert((int) GK_TYPE_COUNT == (int) QZ_TYPE_COUNT, "gk/qz type id drift"
 _Static_assert((int) GK_TYPE_Q4_K == (int) QZ_TYPE_Q4_K,   "gk/qz type id drift");
 _Static_assert((int) GK_TYPE_BF16 == (int) QZ_TYPE_BF16,   "gk/qz type id drift");
 _Static_assert((int) GK_TYPE_NVFP4 == (int) QZ_TYPE_NVFP4, "gk/qz type id drift");
+_Static_assert((int) GK_TYPE_F8_E4M3 == (int) QZ_TYPE_F8_E4M3 && (int) GK_TYPE_F8_E4M3 == 43,
+               "gk/qz type id drift");
 
 // --------------------------------------------------------------------------
 // scalar conversions
@@ -100,6 +102,14 @@ static void to_float_bf16(const void * src, float * dst, int64_t k) {
 
 static void from_float_bf16(const float * src, void * dst, int64_t k) {
     gk_fp32_to_bf16_row(src, (gk_bf16_t *) dst, k);
+}
+
+static void to_float_f8_e4m3(const void * src, float * dst, int64_t k) {
+    qz_f8_e4m3_to_fp32_row((const uint8_t *) src, dst, k);
+}
+
+static void from_float_f8_e4m3(const float * src, void * dst, int64_t k) {
+    qz_fp32_to_f8_e4m3_row(src, (uint8_t *) dst, k);
 }
 
 static void to_float_f64(const void * src, float * dst, int64_t k) {
@@ -257,6 +267,27 @@ static void vec_dot_bf16(int n, float * s, size_t bs,
     *s = (float) sum;
 }
 
+// One byte per weight and 256 possible values: the widening is a table read.
+// The table is filled by gk_traits_init, which every route to this function
+// has been through.
+static float g_f8_e4m3_table[256];
+
+static void vec_dot_f8_e4m3(int n, float * s, size_t bs,
+                            const void * vx, size_t bx,
+                            const void * vy, size_t by, int nrc) {
+    GK_ASSERT(nrc == 1);
+    GK_UNUSED(bs); GK_UNUSED(bx); GK_UNUSED(by);
+
+    const uint8_t * x = (const uint8_t *) vx;
+    const float   * y = (const float *) vy;
+
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        sum += g_f8_e4m3_table[x[i]] * y[i];
+    }
+    *s = sum;
+}
+
 // Widens the weight row a block at a time and multiplies in float. The window
 // is a fixed stack buffer so this stays reentrant and allocation-free; it is
 // sized to hold a whole super-block of any format the codec defines.
@@ -357,6 +388,7 @@ static struct gk_type_traits g_traits[GK_TYPE_COUNT] = {
     GK_TRAITS_FLOAT(GK_TYPE_F16,  "f16",  gk_fp16_t, f16),
     GK_TRAITS_FLOAT(GK_TYPE_BF16, "bf16", gk_bf16_t, bf16),
     GK_TRAITS_STORAGE(GK_TYPE_F64, "f64", double,  f64),
+    GK_TRAITS_FLOAT(GK_TYPE_F8_E4M3, "f8_e4m3", uint8_t, f8_e4m3),
 
     GK_TRAITS_STORAGE(GK_TYPE_I8,  "i8",  int8_t,  i8),
     GK_TRAITS_STORAGE(GK_TYPE_I16, "i16", int16_t, i16),
@@ -460,6 +492,10 @@ static void gk_traits_init(void) {
     static bool done = false;
     if (done) {
         return;
+    }
+
+    for (int i = 0; i < 256; ++i) {
+        g_f8_e4m3_table[i] = qz_f8_e4m3_to_fp32((uint8_t) i);
     }
 
     for (int i = 0; i < GK_TYPE_COUNT; ++i) {

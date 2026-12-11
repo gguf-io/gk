@@ -146,6 +146,16 @@ struct gk_sched {
 
     gk_sched_eval_callback callback_eval;
     void *                 callback_eval_user_data;
+
+    gk_sched_copy_callback callback_copy;
+    void *                 callback_copy_user_data;
+
+    gk_sched_realloc_callback callback_realloc;
+    void *                    callback_realloc_user_data;
+
+    // nodes plus leafs of the run graph at the last reserve or allocation,
+    // which is what tells a reallocation with a cause from one without
+    int prev_graph_size;
 };
 
 // --------------------------------------------------------------------------
@@ -216,6 +226,18 @@ void gk_sched_set_eval_callback(struct gk_sched * s,
                                 gk_sched_eval_callback callback, void * user_data) {
     s->callback_eval           = callback;
     s->callback_eval_user_data = user_data;
+}
+
+void gk_sched_set_copy_callback(struct gk_sched * s,
+                                gk_sched_copy_callback callback, void * user_data) {
+    s->callback_copy           = callback;
+    s->callback_copy_user_data = user_data;
+}
+
+void gk_sched_set_realloc_callback(struct gk_sched * s,
+                                   gk_sched_realloc_callback callback, void * user_data) {
+    s->callback_realloc           = callback;
+    s->callback_realloc_user_data = user_data;
 }
 
 void gk_sched_set_tensor_backend(struct gk_sched * s, struct gk_tensor * node,
@@ -887,7 +909,14 @@ static bool gk_sched_split(struct gk_sched * s, struct gk_cgraph * graph) {
             cur   = bid;
         }
 
-        gk_graph_add_node(s->graph, node);
+        // Carry the node over as it is: gk_graph_add_node would flag it for
+        // computing, and a placeholder branch of gk_build_forward_select must
+        // stay one - its inputs are never set, so running it reads garbage.
+        {
+            const int32_t node_flags = node->flags;
+            gk_graph_add_node(s->graph, node);
+            node->flags = node_flags;
+        }
         s->node_bufs[i] = bid;
 
 
@@ -997,6 +1026,8 @@ bool gk_sched_reserve(struct gk_sched * s, struct gk_cgraph * graph) {
         return false;
     }
 
+    s->prev_graph_size = s->graph->n_nodes + s->graph->n_leafs;
+
     return gk_gallocr_reserve_n(s->galloc, s->graph, s->node_bufs, s->leaf_bufs);
 }
 
@@ -1005,9 +1036,35 @@ bool gk_sched_alloc_graph(struct gk_sched * s, struct gk_cgraph * graph) {
         return false;
     }
 
+    // What each memory holds now, so that growth can be told afterwards. The
+    // allocator grows quietly by design; this is only for a caller that asked
+    // to hear about it.
+    size_t before[GK_SCHED_MAX_BACKENDS];
+    for (int i = 0; i < s->n_backends; ++i) {
+        before[i] = gk_gallocr_get_buffer_size_n(s->galloc, i);
+    }
+
     if (!gk_gallocr_alloc_graph_n(s->galloc, s->graph, s->node_bufs, s->leaf_bufs)) {
         return false;
     }
+
+    const int graph_size = s->graph->n_nodes + s->graph->n_leafs;
+
+    if (s->callback_realloc != NULL) {
+        bool grew = false;
+        for (int i = 0; i < s->n_backends; ++i) {
+            grew = grew || gk_gallocr_get_buffer_size_n(s->galloc, i) != before[i];
+        }
+        if (grew) {
+            // Buffers here are sized by need alone, never by which backend a
+            // node went to, so a change of assignment is not a cause this
+            // scheduler has: the first flag is always false.
+            s->callback_realloc(s, s->graph, false, graph_size != s->prev_graph_size,
+                                s->callback_realloc_user_data);
+        }
+    }
+
+    s->prev_graph_size = graph_size;
 
     s->is_alloc    = true;
     s->alloc_graph = graph;
@@ -1039,8 +1096,29 @@ enum gk_status gk_sched_graph_compute(struct gk_sched * s, struct gk_cgraph * gr
             gk_sched_synchronize(s);
         }
 
-        for (int c = split->copy_start; c < split->copy_end; ++c) {
-            gk_backend_tensor_copy(s->copies[c].src, s->copies[c].dst);
+        // A weight left in host memory is the one input a caller may know how
+        // to move better than whole, so with a copy callback installed those
+        // are offered to it, along with the split's own nodes to look at. They
+        // go last: what the callback decides usually depends on another input
+        // of the same split - which experts a routing picked - and that input
+        // has to be in the split's memory before it is asked.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int c = split->copy_start; c < split->copy_end; ++c) {
+                const bool offer = s->callback_copy != NULL &&
+                                   gk_sched_is_host_weight(s->copies[c].src);
+                if (offer != (pass == 1)) {
+                    continue;
+                }
+                if (offer) {
+                    struct gk_cgraph view =
+                        gk_graph_view(s->graph, split->node_start, split->node_end);
+                    if (s->callback_copy(backend, s->copies[c].src, s->copies[c].dst, &view,
+                                         s->callback_copy_user_data)) {
+                        continue;
+                    }
+                }
+                gk_backend_tensor_copy(s->copies[c].src, s->copies[c].dst);
+            }
         }
 
         if (s->callback_eval == NULL) {

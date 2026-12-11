@@ -133,6 +133,12 @@ struct gk_custom_params {
     void * userdata;
 };
 
+// A custom node with no function is an internal op, known by name (the
+// context pointer); its own parameters sit in the op params from this slot on.
+// gk_compute.c holds the CPU kernels, and a device backend that has one of its
+// own reads the parameters from the same place.
+#define GK_INTERNAL_OP_PARAMS 8
+
 // --------------------------------------------------------------------------
 // narrow float conversions
 //
@@ -228,6 +234,9 @@ GK_API int gk_graph_size(struct gk_cgraph * g);
 // the YaRN correction band, exported for the compatibility layer
 GK_API void gk_rope_corr_dims(int n_dims, int n_ctx_orig, float base,
                               float beta_fast, float beta_slow, float dims[2]);
+GK_API void gk_rope_corr_dims_ext(int n_dims, int n_ctx_orig, float base,
+                                  float beta_fast, float beta_slow, bool truncate,
+                                  float dims[2]);
 
 GK_API bool gk_graph_contains(const struct gk_cgraph * g, const struct gk_tensor * t);
 
@@ -399,6 +408,21 @@ GK_API gk_backend_buffer_t gk_backend_buffer_init(
 // True when the CPU pass has a kernel for this op. Kept next to the dispatch
 // switch so the two cannot drift apart.
 GK_API bool gk_cpu_has_kernel(enum gk_op op);
+
+// The same for one node, which is the question a backend is really asked: a
+// few ops (an internal op named by a string) cannot be judged by number.
+// The indices of the k largest of data[0..n) into idx[0..k), largest first,
+// ties as the standard library's partial sort leaves them (gk_select.cpp says
+// why that, of all things, is specified). idx has room for n.
+void gk_top_k_select(const float * data, int64_t n, int64_t k, int32_t * idx);
+
+GK_API bool gk_cpu_supports_node(const struct gk_tensor * node);
+
+// True for a node that is a form of its op only the CPU pass implements - a
+// parameter or an optional source a device kernel written for the plain op
+// would silently ignore. Device backends decline these in supports_op.
+GK_API bool gk_op_is_cpu_only_variant(const struct gk_tensor * op);
+GK_API bool gk_op_is_cpu_only_form(const struct gk_tensor * op);
 
 // --------------------------------------------------------------------------
 // integer dot paths (gk_vecdot.c)

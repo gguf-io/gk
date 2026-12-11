@@ -179,6 +179,12 @@ int64_t ggml_blck_size(enum ggml_type type)              { return gk_blck_size((
 size_t  ggml_type_size(enum ggml_type type)              { return gk_type_size((enum gk_type) type); }
 size_t  ggml_row_size (enum ggml_type type, int64_t ne)  { return gk_row_size((enum gk_type) type, ne); }
 bool    ggml_is_quantized(enum ggml_type type)           { return gk_is_quantized((enum gk_type) type); }
+
+// The types stored normalised, whose magnitude travels in a scale tensor
+// beside the weight. A statement about the format, not about any one file.
+bool ggml_needs_scale(enum ggml_type type) {
+    return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_F8_E4M3;
+}
 const char * ggml_type_name(enum ggml_type type)         { return gk_type_name((enum gk_type) type); }
 
 double ggml_type_sizef(enum ggml_type type) {
@@ -313,6 +319,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_NVFP4:   return GGML_TYPE_NVFP4;
         case GGML_FTYPE_MOSTLY_Q1_0:    return GGML_TYPE_Q1_0;
         case GGML_FTYPE_MOSTLY_Q2_0:    return GGML_TYPE_Q2_0;
+        case GGML_FTYPE_MOSTLY_F8_E4M3: return GGML_TYPE_F8_E4M3;
         default: GGML_ABORT("unknown ftype %d", (int) ftype);
     }
 }
@@ -402,6 +409,10 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
 
 void ggml_free(struct ggml_context * ctx) {
     gk_free(GKC(ctx));
+}
+
+void ggml_reset(struct ggml_context * ctx) {
+    gk_reset(GKC(ctx));
 }
 
 size_t ggml_used_mem(const struct ggml_context * ctx) {
@@ -710,6 +721,11 @@ struct ggml_tensor * ggml_swiglu_oai(struct ggml_context * ctx, struct ggml_tens
     return GGT(gk_swiglu_oai(CTX, GKT(a), GKT(b), alpha, limit));
 }
 
+struct ggml_tensor * ggml_swiglu_clamp(struct ggml_context * ctx, struct ggml_tensor * a,
+                                       struct ggml_tensor * b, float limit) {
+    return GGT(gk_swiglu_clamp(CTX, GKT(a), GKT(b), limit));
+}
+
 // reductions
 struct ggml_tensor * ggml_sum(struct ggml_context * ctx, struct ggml_tensor * a) {
     return GGT(gk_sum(CTX, GKT(a)));
@@ -803,18 +819,104 @@ struct ggml_tensor * ggml_mul_mat(struct ggml_context * ctx, struct ggml_tensor 
 }
 
 void ggml_mul_mat_set_prec(struct ggml_tensor * a, enum ggml_prec prec) {
+    a = ggml_compat_matmul_of(a);
     GGML_ASSERT(a->op == GGML_OP_MUL_MAT);
     gk_set_op_params_i32(GKT(a), 0, (int32_t) prec);
 }
 
 void ggml_mul_mat_set_hint(struct ggml_tensor * a, enum ggml_op_hint hint) {
+    a = ggml_compat_matmul_of(a);
     GGML_ASSERT(a->op == GGML_OP_MUL_MAT);
     gk_set_op_params_i32(GKT(a), 1, (int32_t) hint);
+}
+
+// The four below accept the result of a scaled matmul as well as a matmul,
+// and act on the matmul either way - see ggml_compat_matmul_of.
+bool ggml_prec_set_acc(struct ggml_tensor * a, enum ggml_prec prec) {
+    return gk_prec_set_acc(GKT(ggml_compat_matmul_of(a)), (enum gk_prec) prec);
+}
+
+bool ggml_prec_set_src(struct ggml_tensor * a, enum ggml_prec prec, int idx) {
+    return gk_prec_set_src(GKT(ggml_compat_matmul_of(a)), (enum gk_prec) prec, idx);
+}
+
+enum ggml_prec ggml_prec_get_acc(const struct ggml_tensor * a) {
+    return (enum ggml_prec) gk_prec_get_acc(GK_CONST_T(ggml_compat_matmul_of(a)));
+}
+
+enum ggml_prec ggml_prec_get_src(const struct ggml_tensor * a, int idx) {
+    return (enum ggml_prec) gk_prec_get_src(GK_CONST_T(ggml_compat_matmul_of(a)), idx);
+}
+
+static struct ggml_tensor * ggml_compat_mark_scaled(struct gk_tensor * outer) {
+    gk_set_op_params_i32(outer, GGML_COMPAT_SCALED_SLOT, GGML_COMPAT_SCALED_MAGIC);
+    return GGT(outer);
+}
+
+// A weight scale multiplies the result: (s*W) x == s * (W x), row for row. So
+// the scaled forms are the plain matmul and one more elementwise node, and
+// the matmul every backend already runs is not touched. scale_b describes the
+// activations' range for an implementation that wants to requantize them; it
+// does not enter the result, and nothing here uses it.
+//
+// Unlike the reference these do not insist on a scale for the types that are
+// stored normalised: a file without one has simply been written with the
+// magnitude folded in, and the callers that care refuse such a file earlier
+// and with a better message.
+struct ggml_tensor * ggml_mul_mat_ext(struct ggml_context * ctx, struct ggml_tensor * a,
+                                      struct ggml_tensor * b, struct ggml_tensor * scale_a,
+                                      struct ggml_tensor * scale_b) {
+    GGML_ASSERT(scale_a == NULL || scale_a->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_b == NULL || scale_b->type == GGML_TYPE_F32);
+
+    struct gk_tensor * mm = gk_mul_mat(CTX, GKT(a), GKT(b));
+    if (scale_a == NULL) {
+        return GGT(mm);
+    }
+
+    // one value for the whole weight, or one per row of it - which is one per
+    // element along dimension 0 of the result, the way a multiply broadcasts
+    GGML_ASSERT(ggml_is_scalar(scale_a) ||
+                (ggml_is_vector(scale_a) && scale_a->ne[0] == a->ne[1]));
+
+    return ggml_compat_mark_scaled(gk_mul(CTX, mm, GKT(scale_a)));
 }
 
 struct ggml_tensor * ggml_mul_mat_id(struct ggml_context * ctx, struct ggml_tensor * as,
                                      struct ggml_tensor * b, struct ggml_tensor * ids) {
     return GGT(gk_mul_mat_id(CTX, GKT(as), GKT(b), GKT(ids)));
+}
+
+struct ggml_tensor * ggml_mul_mat_id_ext(struct ggml_context * ctx, struct ggml_tensor * as,
+                                         struct ggml_tensor * b, struct ggml_tensor * ids,
+                                         struct ggml_tensor * scale_as, struct ggml_tensor * scale_b) {
+    GGML_ASSERT(scale_as == NULL || scale_as->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_b == NULL || scale_b->type == GGML_TYPE_F32);
+
+    struct gk_tensor * mm = gk_mul_mat_id(CTX, GKT(as), GKT(b), GKT(ids));
+    if (scale_as == NULL) {
+        return GGT(mm);
+    }
+
+    struct gk_tensor * s = GKT(scale_as);
+
+    const bool per_tensor = ggml_is_scalar(scale_as);
+    const bool per_expert = ggml_is_vector(scale_as) && s->ne[0] == as->ne[2];
+    const bool per_ch_exp = s->ne[0] == as->ne[1] && s->ne[1] == as->ne[2] &&
+                            s->ne[2] == 1 && s->ne[3] == 1;
+    GGML_ASSERT(per_tensor || per_expert || per_ch_exp);
+
+    if (per_tensor) {
+        return ggml_compat_mark_scaled(gk_mul(CTX, mm, s));
+    }
+
+    // The scale of the expert each slot was routed to: a lookup through the
+    // same ids the matmul used, which can hold -1 for an empty slot - the one
+    // thing a row gather cannot be handed, and why this is its own node.
+    if (per_expert) {
+        s = gk_reshape_2d(CTX, s, 1, s->ne[0]);
+    }
+    return ggml_compat_mark_scaled(gk_mul_id(CTX, mm, s, GKT(ids)));
 }
 
 struct ggml_tensor * ggml_out_prod(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b) {
@@ -1099,6 +1201,14 @@ struct ggml_tensor * ggml_rope_custom_inplace(struct ggml_context * ctx, struct 
                            freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow));
 }
 
+struct ggml_tensor * ggml_rope_set_offset(struct ggml_tensor * a, int n_offs) {
+    return GGT(gk_rope_set_offset(GKT(a), n_offs));
+}
+
+struct ggml_tensor * ggml_rope_set_truncate(struct ggml_tensor * a, bool truncate) {
+    return GGT(gk_rope_set_truncate(GKT(a), truncate));
+}
+
 void ggml_rope_yarn_corr_dims(int n_dims, int n_ctx_orig, float freq_base,
                               float beta_fast, float beta_slow, float dims[2]) {
     gk_rope_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, dims);
@@ -1109,11 +1219,9 @@ struct ggml_tensor * ggml_rope_ext_back(struct ggml_context * ctx, struct ggml_t
                                    int n_dims, int mode, int n_ctx_orig,
                                    float freq_base, float freq_scale, float ext_factor,
                                    float attn_factor, float beta_fast, float beta_slow) {
-    GGML_UNUSED(ctx); GGML_UNUSED(a); GGML_UNUSED(b); GGML_UNUSED(c);
-    GGML_UNUSED(n_dims); GGML_UNUSED(mode); GGML_UNUSED(n_ctx_orig);
-    GGML_UNUSED(freq_base); GGML_UNUSED(freq_scale); GGML_UNUSED(ext_factor);
-    GGML_UNUSED(attn_factor); GGML_UNUSED(beta_fast); GGML_UNUSED(beta_slow);
-    GGML_ABORT("gradient ops are not supported");
+    // not only a gradient: models that un-rotate an output build this forward
+    return GGT(gk_rope_ext_back(CTX, GKT(a), GKT(b), GKT(c), n_dims, mode, n_ctx_orig,
+                                freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow));
 }
 
 struct ggml_tensor * ggml_rope_multi_back(struct ggml_context * ctx, struct ggml_tensor * a,
@@ -1121,11 +1229,8 @@ struct ggml_tensor * ggml_rope_multi_back(struct ggml_context * ctx, struct ggml
                                    int n_dims, int sections[4], int mode, int n_ctx_orig,
                                    float freq_base, float freq_scale, float ext_factor,
                                    float attn_factor, float beta_fast, float beta_slow) {
-    GGML_UNUSED(ctx); GGML_UNUSED(a); GGML_UNUSED(b); GGML_UNUSED(c);
-    GGML_UNUSED(n_dims); GGML_UNUSED(sections); GGML_UNUSED(mode); GGML_UNUSED(n_ctx_orig);
-    GGML_UNUSED(freq_base); GGML_UNUSED(freq_scale); GGML_UNUSED(ext_factor);
-    GGML_UNUSED(attn_factor); GGML_UNUSED(beta_fast); GGML_UNUSED(beta_slow);
-    GGML_ABORT("gradient ops are not supported");
+    return GGT(gk_rope_multi_back(CTX, GKT(a), GKT(b), GKT(c), n_dims, sections, mode, n_ctx_orig,
+                                  freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow));
 }
 
 // convolution
@@ -1340,6 +1445,47 @@ struct ggml_tensor * ggml_flash_attn_ext(struct ggml_context * ctx,
                                  scale, max_bias, logit_softcap));
 }
 
+struct ggml_tensor * ggml_flash_attn_ext_rows(struct ggml_context * ctx,
+                                         struct ggml_tensor * q, struct ggml_tensor * k,
+                                         struct ggml_tensor * v, struct ggml_tensor * mask,
+                                         struct ggml_tensor * kv_rows,
+                                         float scale, float max_bias, float logit_softcap) {
+    return GGT(gk_flash_attn_ext_rows(CTX, GKT(q), GKT(k), GKT(v), GKT(mask), GKT(kv_rows),
+                                      scale, max_bias, logit_softcap));
+}
+
+void ggml_flash_attn_ext_set_n_kv_max(struct ggml_tensor * a, int32_t n_kv_max) {
+    gk_flash_attn_ext_set_n_kv_max(GKT(a), n_kv_max);
+}
+
+void ggml_flash_attn_ext_set_sinks(struct ggml_tensor * a, struct ggml_tensor * sinks) {
+    gk_flash_attn_ext_set_sinks(GKT(a), GKT(sinks));
+}
+
+void ggml_flash_attn_ext_set_bias(struct ggml_tensor * a, struct ggml_tensor * bias,
+                                  struct ggml_tensor * bias_idxs) {
+    gk_flash_attn_ext_set_bias(GKT(a), GKT(bias), GKT(bias_idxs));
+}
+
+bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] != NULL;
+}
+
+bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[7] != NULL;
+}
+
+// the two older spellings
+bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
+    return ggml_flash_attn_ext_bias_is_indexed(a);
+}
+
+void ggml_flash_attn_ext_add_indexed_bias(struct ggml_tensor * a, struct ggml_tensor * bias,
+                                          struct ggml_tensor * bias_idxs) {
+    GGML_ASSERT((bias == NULL) == (bias_idxs == NULL));
+    gk_flash_attn_ext_set_bias(GKT(a), GKT(bias), GKT(bias_idxs));
+}
+
 void ggml_flash_attn_ext_set_prec(struct ggml_tensor * a, enum ggml_prec prec) {
     gk_flash_attn_ext_set_prec(GKT(a), (enum gk_prec) prec);
 }
@@ -1367,8 +1513,9 @@ struct ggml_tensor * ggml_ssm_conv(struct ggml_context * ctx, struct ggml_tensor
 
 struct ggml_tensor * ggml_ssm_scan(struct ggml_context * ctx, struct ggml_tensor * s, struct ggml_tensor * x,
                                    struct ggml_tensor * dt, struct ggml_tensor * A,
-                                   struct ggml_tensor * B, struct ggml_tensor * C, struct ggml_tensor * ids) {
-    return GGT(gk_ssm_scan(CTX, GKT(s), GKT(x), GKT(dt), GKT(A), GKT(B), GKT(C), GKT(ids)));
+                                   struct ggml_tensor * B, struct ggml_tensor * C, struct ggml_tensor * ids,
+                                   int64_t K) {
+    return GGT(gk_ssm_scan(CTX, GKT(s), GKT(x), GKT(dt), GKT(A), GKT(B), GKT(C), GKT(ids), K));
 }
 
 struct ggml_tensor * ggml_win_part(struct ggml_context * ctx, struct ggml_tensor * a, int w) {
@@ -1426,6 +1573,17 @@ struct ggml_tensor * ggml_gated_delta_net(struct ggml_context * ctx, struct ggml
     return GGT(gk_gated_delta_net(CTX, GKT(q), GKT(k), GKT(v), GKT(g), GKT(beta), GKT(state), K));
 }
 
+struct ggml_tensor * ggml_gated_delta_net_ext(struct ggml_context * ctx, struct ggml_tensor * q,
+                                    struct ggml_tensor * k, struct ggml_tensor * v,
+                                    struct ggml_tensor * g, struct ggml_tensor * beta,
+                                    struct ggml_tensor * state,
+                                    struct ggml_tensor * pend_k, struct ggml_tensor * pend_v,
+                                    struct ggml_tensor * pend_gb, struct ggml_tensor * n_rep,
+                                    bool keep) {
+    return GGT(gk_gated_delta_net_ext(CTX, GKT(q), GKT(k), GKT(v), GKT(g), GKT(beta), GKT(state),
+                                      GKT(pend_k), GKT(pend_v), GKT(pend_gb), GKT(n_rep), keep));
+}
+
 struct ggml_tensor * ggml_lightning_indexer(struct ggml_context * ctx, struct ggml_tensor * q,
                                     struct ggml_tensor * k, struct ggml_tensor * weights,
                                     struct ggml_tensor * mask) {
@@ -1447,6 +1605,17 @@ struct ggml_tensor * ggml_dsv4_hc_post(struct ggml_context * ctx, struct ggml_te
                                     struct ggml_tensor * residual, struct ggml_tensor * post,
                                     struct ggml_tensor * comb) {
     return GGT(gk_dsv4_hc_post(CTX, GKT(x), GKT(residual), GKT(post), GKT(comb)));
+}
+
+struct ggml_tensor * ggml_dsv4_hc_pre_gated(struct ggml_context * ctx, struct ggml_tensor * x,
+                                    struct ggml_tensor * gate, float scale) {
+    return GGT(gk_dsv4_hc_pre_gated(CTX, GKT(x), GKT(gate), scale));
+}
+
+struct ggml_tensor * ggml_top_k_mask(struct ggml_context * ctx, struct ggml_tensor * mask,
+                                    struct ggml_tensor * top_k, struct ggml_tensor * score,
+                                    struct ggml_tensor * blocks, struct ggml_tensor * extra) {
+    return GGT(gk_top_k_mask(CTX, GKT(mask), GKT(top_k), GKT(score), GKT(blocks), GKT(extra)));
 }
 
 // custom ops
@@ -1546,6 +1715,10 @@ size_t ggml_graph_overhead_custom(size_t size, bool grads) {
 
 void ggml_build_forward_expand(struct ggml_cgraph * graph, struct ggml_tensor * tensor) {
     gk_build_forward_expand(GKG(graph), GKT(tensor));
+}
+
+void ggml_build_forward_order(struct ggml_cgraph * graph, struct ggml_tensor * tensor) {
+    gk_build_forward_order(GKG(graph), GKT(tensor));
 }
 
 struct ggml_tensor * ggml_build_forward_select(struct ggml_cgraph * graph,

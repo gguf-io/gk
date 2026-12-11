@@ -69,6 +69,7 @@ set(GK_SOURCES
     src/gk_names.c
     src/gk_pool.c
     src/gk_sched.c
+    src/gk_select.cpp
     src/gk_ops.c
     src/gk_traits.c
     src/gk_vecdot.c
